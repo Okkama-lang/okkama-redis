@@ -23,7 +23,7 @@ no license is granted. Do not add one without his decision.
 | Platform | Package (Okkama suites, quickstart) | Rust core (live tests) |
 |---|---|---|
 | macOS arm64 | verified locally | verified locally |
-| Linux x86_64 | see "Platforms" below | verified in CI |
+| Linux x86_64 | verified locally under emulation (see Platforms) | verified in CI |
 
 ## Install
 
@@ -134,7 +134,7 @@ async main() is int {
 ```
 <!-- quickstart:end -->
 
-TLS and an ACL user:
+TLS and an ACL user (a fragment; `File` and `Path` come from `fs/file` and `fs/path`):
 
 ```okkama
 let client = await Options(host: "cache.example.net", port: 6380, tls: true,
@@ -278,7 +278,7 @@ blocking function see the cancellation flag (Okkama #1257). Therefore:
 | Feature | Status |
 |---|---|
 | Standalone Redis / Valkey, TCP, TLS (verified, mutual TLS optional), AUTH, ACL users, RESP2/RESP3, logical databases | supported, tested |
-| Pub/Sub (SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE) | **not supported**: refused; PUBLISH works as a plain command |
+| Pub/Sub (SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE) | **not supported**: refused before sending (PUBLISH can be sent with `command`, untested) |
 | Streams (XADD, XREAD, consumer groups) | **not provided** as typed actions and **not tested**; simple stream commands can be sent with `command` at your own risk, blocking XREAD has the cancellation limits above |
 | Sentinel | **not supported** |
 | Cluster | **not supported**: `MOVED`/`ASK`/`CROSSSLOT` surface as `server` errors |
@@ -370,13 +370,20 @@ token, no secrets:
   `okkama check`, README/quickstart identity, and a clean Blade project that installs a copy of
   this repository as `pkg/redis`, runs `blade sync` and type-checks the quickstart and all suites.
 - **extension**: builds the native extension, runs `blade build`/`blade run` and the Okkama suites
-  against both servers. **Blocked**: it needs `okkama-ext`, which is not published and is not
-  vendored here, so the job fails with that reason (never green) until the SDK resolves from
-  crates.io.
+  against both servers. **Blocked** by Okkama #1238: it needs `okkama-ext`, which is not
+  published and is not vendored here, so the job fails with that reason (never green) until the
+  SDK resolves from crates.io. When it does, `native/Cargo.lock` must be refreshed once (today it
+  records the SDK as a patched path).
 
 ## Platforms
 
-macOS arm64 is verified locally end to end (core live tests, Blade build/run, all Okkama suites,
-Redis and Valkey, RESP2 and RESP3). Linux x86_64: the core live tests run in CI; the extension and
-Okkama suites on Linux x86_64 are covered by the blocked CI job above, see the report in the work
-branch history for the local emulated run.
+- **macOS arm64**: verified locally end to end with the released 0.7.2 archive: core live tests;
+  a clean Blade project with `pkg/redis` (`blade sync`, `blade build`, `blade run` of the
+  quickstart); all Okkama suites on Redis 7.4.2 and Valkey 8.1.12 over RESP2 and RESP3, also with
+  `OKKAMA_EXT_CHECK=1`.
+- **Linux x86_64**: the core live tests run in CI on Ubuntu 24.04. The extension and Okkama suites
+  were verified locally only under emulation: the extension cross-compiled for
+  `x86_64-unknown-linux-gnu` (rustc 1.99 in an arm64 container; rustc itself crashes under QEMU),
+  then the released Linux 0.7.2 `okkama` ran the quickstart and all suites against both servers
+  and protocols in an emulated amd64 container (`blade sync` there, `okkama run --ext` instead of
+  `blade build`). A native Linux x86_64 run of `blade build`/`blade run` waits for the CI job above.
