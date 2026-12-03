@@ -134,10 +134,10 @@ pub(crate) fn command_error(e: redis::RedisError) -> Error {
     if e.is_timeout() {
         return Error::Timeout;
     }
-    if let Some(errors) = e.clone().into_server_errors() {
-        if let Some((_, first)) = errors.first() {
-            return server_error(first);
-        }
+    if let Some(errors) = e.clone().into_server_errors()
+        && let Some((_, first)) = errors.first()
+    {
+        return server_error(first);
     }
     if let redis::ErrorKind::Server(_) | redis::ErrorKind::Extension = e.kind() {
         return Error::Server {

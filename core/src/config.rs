@@ -104,15 +104,15 @@ impl Config {
         if self.username.is_some() && self.password.is_none() {
             return bad("a username needs a password");
         }
-        if let Some(u) = &self.username {
-            if u.is_empty() || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return bad("username must be nonempty without spaces or control characters");
-            }
+        if let Some(u) = &self.username
+            && (u.is_empty() || u.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return bad("username must be nonempty without spaces or control characters");
         }
-        if let Some(p) = &self.password {
-            if p.is_empty() {
-                return bad("password must be nonempty");
-            }
+        if let Some(p) = &self.password
+            && p.is_empty()
+        {
+            return bad("password must be nonempty");
         }
         if self.database < 0 || self.database > i64::from(i32::MAX) {
             return bad("database must be 0..2147483647");
@@ -122,10 +122,10 @@ impl Config {
                 return Err(Error::InvalidConfig(format!("{name} must be 1 ms..24 h")));
             }
         }
-        if let Some(d) = self.idle_check {
-            if d.is_zero() || d > MAX_TIMEOUT {
-                return bad("idle check must be 1 ms..24 h");
-            }
+        if let Some(d) = self.idle_check
+            && (d.is_zero() || d > MAX_TIMEOUT)
+        {
+            return bad("idle check must be 1 ms..24 h");
         }
         if let Some(tls) = &self.tls {
             if tls.client_cert_pem.is_some() != tls.client_key_pem.is_some() {

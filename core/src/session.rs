@@ -100,12 +100,12 @@ fn check_command(args: &[Vec<u8>]) -> Result<()> {
     if REFUSED.contains(&upper.as_str()) {
         return Err(Error::InvalidArgument(format!("{upper} is managed by the package and cannot be sent directly")));
     }
-    if upper == "CLIENT" {
-        if let Some(sub) = args.get(1) {
-            let sub = String::from_utf8_lossy(sub).to_ascii_uppercase();
-            if sub == "REPLY" || sub == "TRACKING" {
-                return Err(Error::InvalidArgument(format!("CLIENT {sub} would desynchronise replies")));
-            }
+    if upper == "CLIENT"
+        && let Some(sub) = args.get(1)
+    {
+        let sub = String::from_utf8_lossy(sub).to_ascii_uppercase();
+        if sub == "REPLY" || sub == "TRACKING" {
+            return Err(Error::InvalidArgument(format!("CLIENT {sub} would desynchronise replies")));
         }
     }
     Ok(())
@@ -219,13 +219,13 @@ impl Session {
             return Err(Error::Closed);
         }
         let idle_for = st.last_used.elapsed();
-        if let (Some(idle), Some(conn)) = (self.config.idle_check, st.conn.as_mut()) {
-            if idle_for >= idle {
-                let mut ping = Vec::new();
-                pack(&[b"PING".to_vec()], &mut ping);
-                if exchange(conn, &ping, 1, self.config.command_timeout).is_err() || !conn.is_open() {
-                    st.conn = None;
-                }
+        if let (Some(idle), Some(conn)) = (self.config.idle_check, st.conn.as_mut())
+            && idle_for >= idle
+        {
+            let mut ping = Vec::new();
+            pack(&[b"PING".to_vec()], &mut ping);
+            if exchange(conn, &ping, 1, self.config.command_timeout).is_err() || !conn.is_open() {
+                st.conn = None;
             }
         }
         if st.conn.is_none() {
