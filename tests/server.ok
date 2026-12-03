@@ -1,0 +1,84 @@
+module suite/server;
+
+// The server under test, described by scripts/okkama-tests.sh in the
+// environment: host, plain and TLS ports, protocol, test-only passwords and
+// the directory of the throwaway test certificates.
+
+import "pkg/redis/src/redis" take Options, Client;
+import "os/environment" take Environment;
+import "fs/file" take File;
+import "fs/path" take Path;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock;
+
+// Settings of the server under test.
+object Server {
+    has env is Environment;
+
+    // Reads the environment once.
+    Server() {
+        env = Environment();
+    }
+
+    // Host name (localhost).
+    host() is string {
+        env.text("OKKAMA_REDIS_TEST_HOST");
+    }
+
+    // Plain-text port.
+    port() is int {
+        env.int("OKKAMA_REDIS_TEST_PORT");
+    }
+
+    // TLS port.
+    tls_port() is int {
+        env.int("OKKAMA_REDIS_TEST_TLS_PORT");
+    }
+
+    // Whether this run speaks RESP3.
+    resp3() is bool {
+        env.boolean("OKKAMA_REDIS_TEST_RESP3");
+    }
+
+    // Test-only password of the default user.
+    password() is string {
+        env.text("OKKAMA_REDIS_TEST_PASSWORD");
+    }
+
+    // Test-only password of the ACL user app.
+    app_password() is string {
+        env.text("OKKAMA_REDIS_TEST_APP_PASSWORD");
+    }
+
+    // A test certificate file (PEM).
+    pem(name is string) is @byte {
+        File(Path(env.text("OKKAMA_REDIS_TEST_CERTS"), name)).binary().bytes();
+    }
+
+    // A key unique to this run.
+    key(name is string) is string {
+        "okt:" + env.text("OKKAMA_REDIS_TEST_RUN") + ":" + name;
+    }
+
+    // Plain connection as the default user.
+    options() is Options {
+        Options(
+            host: self.host(),
+            port: self.port(),
+            password: self.password(),
+            resp3: self.resp3(),
+            connect_timeout: Duration(seconds: 3.rat()),
+            command_timeout: Duration(seconds: 3.rat())
+        );
+    }
+
+    // A connected client for options().
+    async client() is Client {
+        await self.options().connect();
+    }
+
+    // Milliseconds on the monotonic clock.
+    now() is int {
+        int(SystemClock().monotonic_instant().reading().nanoseconds() / 1000000);
+    }
+}

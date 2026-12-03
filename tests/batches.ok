@@ -1,0 +1,133 @@
+module suite/batches;
+
+// Pipelines, MULTI/EXEC transactions and WATCH against a live server.
+
+import "server" take Server;
+import "pkg/redis/src/redis" take Client, Value, Command, Replies, RedisError, Watch;
+
+async test "a pipeline keeps each reply in place, errors included" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("p");
+    let list = server.key("p-list");
+    let replies = await client.pipeline([
+        Command("SET", [key, "1"]),
+        Command("INCR", [key]),
+        Command("RPUSH", [list, "x"]),
+        Command("INCR", [list]),
+        Command("GET", [key]),
+        Command("HGETALL", [server.key("p-none")])
+    ]);
+    test.is(replies.size(), 6);
+    test.is(replies.status(0), "OK");
+    test.is(replies.int(1), 2);
+    test.is(replies.kind(3), "error");
+    let code = match replies.error(3) {
+        case Maybe.some(RedisError.server(c, _)): c;
+        else {
+            "";
+        }
+    };
+    test.is(code, "WRONGTYPE");
+    test.ok(replies.error(1) == Maybe<RedisError>.none);
+    test.is((replies.value(4) else Value(data: [])).string(), "2");
+    test.is(replies.pairs(5).size(), 0);
+    test.ok(!replies.aborted());
+    let empty = await client.pipeline([]);
+    test.is(empty.size(), 0);
+    test.is(await client.delete([key, list]), 2);
+}
+
+async test "a transaction runs every queued command" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("t");
+    let list = server.key("t-list");
+    await client.list_push_back(list, ["x"]);
+    let replies = await client.transaction([
+        Command("SET", [key, "1"]),
+        Command("INCR", [list]),
+        Command("INCR", [key])
+    ]);
+    test.is(replies.size(), 3);
+    // A runtime error inside EXEC stays in its place; the others still ran.
+    test.is(replies.kind(1), "error");
+    test.is(replies.int(2), 2);
+    test.is(await client.delete([key, list]), 2);
+}
+
+async test "a command refused while queueing aborts the whole transaction" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("abort");
+    await client.set(key, "before");
+    let code = try {
+        await client.transaction([Command("SET", [key, "after"]), Command("INCR", [])]);
+        "";
+    }
+    catch RedisError.server(c, _) {
+        c;
+    };
+    test.is(code, "EXECABORT");
+    test.is((await client.get(key) else Value(data: [])).string(), "before");
+    // The connection is clean: no transaction is left open.
+    test.is(await client.increment(server.key("abort-n")), 1);
+    test.is(await client.delete([key, server.key("abort-n")]), 2);
+}
+
+async test "WATCH commits when nothing changed and aborts when a key did" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("w");
+    await client.set(key, "10");
+    let first = await client.watch([key]);
+    let current = (await first.get(key) else Value(data: [])).int();
+    match await first.commit([Command("SET", [key, (current + 1).string()])]) {
+        case Maybe.some(r): test.is(r.status(0), "OK");
+        case Maybe.none: test.fail("nothing changed the key");
+    }
+    test.is((await client.get(key) else Value(data: [])).int(), 11);
+
+    let second = await client.watch([key]);
+    let seen = (await second.get(key) else Value(data: [])).int();
+    await client.set(key, "changed elsewhere");
+    let outcome = await second.commit(
+        [Command("SET", [key, (seen + 1).string()]), Command("SET", [server.key("w-side"), "1"])]
+    );
+    test.ok(outcome == Maybe<Replies>.none);
+    test.is((await client.get(key) else Value(data: [])).string(), "changed elsewhere");
+    test.is(await client.exists([server.key("w-side")]), 0);
+    test.is(await client.delete([key]), 1);
+}
+
+async test "a WATCH session never reconnects" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("wl");
+    await client.set(key, "1");
+    let watch = await client.watch([key]);
+    let id = (await watch.command(Command("CLIENT", ["ID"]))).int(0);
+    let admin = await server.client();
+    await admin.command(Command("CLIENT", ["KILL", "ID", id.string()]));
+    let first = try {
+        await watch.commit([Command("SET", [key, "2"])]);
+        "committed";
+    }
+    catch RedisError.disconnected(_) {
+        "unknown";
+    }
+    catch RedisError.watch_lost {
+        "lost";
+    };
+    test.ok(first == "unknown" || first == "lost");
+    let second = try {
+        await watch.get(key);
+        "read";
+    }
+    catch RedisError.watch_lost {
+        "lost";
+    };
+    test.is(second, "lost");
+    test.is((await client.get(key) else Value(data: [])).string(), "1");
+    test.is(await client.delete([key]), 1);
+}
