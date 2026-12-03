@@ -12,6 +12,10 @@
 #
 #     . scripts/test-env.sh && scripts/servers-up.sh
 #     OKKAMA_EXT_SDK=/path/to/okkama/okkama-rs/crates/okkama-ext scripts/okkama-tests.sh [suite...]
+#
+# OKKAMA_REDIS_CHECK_ONLY=1 stops after `blade sync` and type-checks the
+# quickstart and the suites against the installed package (no Cargo, no SDK,
+# no servers).
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 . "$here/scripts/test-env.sh"
@@ -46,6 +50,14 @@ cp "$here/examples/quickstart.ok" src/main.ok
 cp "$here"/tests/*.ok tests/
 
 blade sync
+if [[ "${OKKAMA_REDIS_CHECK_ONLY:-}" == 1 ]]; then
+    # Compile-time checks only: no Cargo, no servers.
+    for f in src/main.ok tests/*.ok; do
+        echo "== okkama check $f"
+        okkama check "$f"
+    done
+    exit 0
+fi
 if ! blade build; then
     echo "::error::blade build failed. If Cargo cannot find okkama-ext: the Okkama Rust SDK is not published yet; set OKKAMA_EXT_SDK (see README, Install)." >&2
     exit 1

@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  OKKAMA_VERSION: "0.7.2"
+  RUST_VERSION: "1.97.1"
+
+jobs:
+  core:
+    name: Rust core (fmt, clippy, --locked build, unit, live Redis + Valkey)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - name: Format (core and native)
+        run: |
+          cargo fmt --manifest-path core/Cargo.toml --check
+          cargo fmt --manifest-path native/Cargo.toml --check
+      - name: Clippy
+        run: cargo clippy --manifest-path core/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Build (--locked)
+        run: cargo build --manifest-path core/Cargo.toml --locked --all-targets
+      - name: Unit tests
+        run: cargo test --manifest-path core/Cargo.toml --locked --lib
+      - name: Start Redis 7.4.2 and Valkey 8.1.12 (TLS, password, ACL user)
+        run: |
+          . scripts/test-env.sh
+          scripts/servers-up.sh
+      - name: Live tests against Redis and Valkey (RESP2 and RESP3)
+        run: |
+          . scripts/test-env.sh
+          cargo test --manifest-path core/Cargo.toml --locked --test live
+      - name: Stop servers
+        if: always()
+        run: scripts/servers-down.sh
+
+  okkama:
+    name: Okkama sources with released Okkama/Blade (fmt, check via a clean Blade project, README)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok
+      - name: Package module
+        run: okkama check src/redis.ok
+      - name: README quickstart is examples/quickstart.ok
+        run: scripts/check-readme.sh
+      - name: Clean Blade project with pkg/redis copied, sync and type-check every program
+        run: OKKAMA_REDIS_CHECK_ONLY=1 scripts/okkama-tests.sh
+
+  extension:
+    # The native extension depends on the Okkama Rust SDK (okkama-ext 0.1.0,
+    # Okkama #1238), which is not published yet. This job builds it and runs
+    # the Okkama suites and the README quickstart through `blade run` as soon
+    # as okkama-ext resolves from crates.io; until then it fails on purpose
+    # with the reason. It is never green without having run the suites.
+    name: Native extension + Blade build/run + Okkama suites (blocked until okkama-ext is published)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Is the Okkama Rust SDK available?
+        run: |
+          if ! cargo info --registry crates-io okkama-ext@0.1.0 >/dev/null 2>&1; then
+            echo "::error title=Blocked: Okkama Rust SDK not published::okkama-ext 0.1.0 (Okkama #1238) is not on crates.io, and this repository does not vendor it. The native extension, blade build/run and the Okkama suites cannot run in CI. Locally they run with OKKAMA_EXT_SDK pointing at an SDK checkout (README, Tests)."
+            exit 1
+          fi
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Native extension (--locked)
+        run: cargo build --manifest-path native/Cargo.toml --locked --release
+      - name: Start Redis and Valkey
+        run: |
+          . scripts/test-env.sh
+          scripts/servers-up.sh
+      - name: Blade sync/build/run (README quickstart) and Okkama suites, Redis and Valkey, RESP2 and RESP3
+        run: |
+          . scripts/test-env.sh
+          scripts/okkama-tests.sh
+      - name: Stop servers
+        if: always()
+        run: scripts/servers-down.sh

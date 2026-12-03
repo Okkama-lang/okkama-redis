@@ -37,7 +37,7 @@ async main() is int {
     out.writeln("pipeline: " + replies.int(0).string() + " " +
         (replies.value(1) else Value(data: [])).string());
 
-    // A transaction: MULTI/EXEC, all or nothing is queued.
+    // A transaction: MULTI/EXEC, the commands run together.
     let done = await client.transaction([
         Command("SET", ["quickstart:a", "1"]),
         Command("INCR", ["quickstart:a"])
