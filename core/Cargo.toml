@@ -1,0 +1,15 @@
+[package]
+name = "okkama-redis-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Redis/Valkey session logic for the okkama-redis package: configuration, connection lifecycle, error classification and reply shapes over redis-rs. No Okkama SDK code."
+
+[dependencies]
+# Synchronous redis-rs API only: every command runs on Okkama's blocking pool,
+# so no async runtime is linked. TLS goes through rustls with the ring provider.
+redis = { version = "=1.8.3", default-features = false, features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[workspace]
