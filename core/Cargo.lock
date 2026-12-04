@@ -239,6 +239,7 @@ version = "0.1.0"
 dependencies = [
  "redis",
  "rustls",
+ "rustls-native-certs",
 ]
 
 [[package]]
@@ -296,8 +297,6 @@ dependencies = [
  "combine",
  "itoa",
  "percent-encoding",
- "rustls",
- "rustls-native-certs",
  "ryu",
  "socket2",
  "url",

@@ -3,10 +3,16 @@
 //! Lifecycle rules (they are the package's contract, see README "Semantics"):
 //!
 //! * `open` connects eagerly, so a bad address, TLS or credentials fail there.
-//! * Every command runs under the session lock with a deadline. Its bytes are
-//!   written, then its replies read; the deadline bounds the whole read phase.
+//! * One command at a time holds the connection, with a deadline. Its bytes are
+//!   written, then its replies read; the deadline bounds the whole exchange.
+//! * A caller may pass a stop request (`*_until`). It is checked between waits
+//!   of at most [`SLICE`](crate::SLICE): while waiting for the connection, while
+//!   connecting and while exchanging. A stop before anything was sent leaves
+//!   the connection in place; a stop during the exchange drops it (its protocol
+//!   state is unknown), which also ends a blocking command on the server. Either
+//!   way the result is `Cancelled` and the command is never sent again.
 //! * A server error reply leaves the connection in place.
-//! * Any other failure (timeout, I/O error, protocol error) drops the
+//! * Any other failure (timeout, stop, I/O error, protocol error) drops the
 //!   connection. The failed command is reported (`Timeout` / `Disconnected`,
 //!   outcome unknown) and is **never** sent again.
 //! * The next command of an ordinary session connects anew (TCP, TLS, HELLO or
@@ -18,15 +24,15 @@
 //!   sent, so a connection the server closed while idle is replaced instead of
 //!   turning the next command into an unknown outcome.
 //! * `close` marks the session closed at once. A command already running
-//!   finishes (bounded by its deadline), then the connection is dropped; commands
-//!   that have not started fail with `Closed`.
+//!   finishes (bounded by its deadline or its stop request), then the connection
+//!   is dropped; commands that have not started fail with `Closed`.
 
 use crate::config::Config;
-use crate::error::{Error, Result, breaks_connection, command_error, connect_error};
+use crate::error::{Error, Result, breaks_connection, command_error};
 use crate::reply::Reply;
-use redis::ConnectionLike;
+use crate::transport::{Link, SLICE, Stop, never, pack};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Commands refused on a shared session because they change connection state
@@ -69,7 +75,12 @@ pub struct Batch {
 }
 
 struct State {
-    conn: Option<redis::Connection>,
+    /// The idle connection; a running command holds it outside the lock.
+    conn: Option<Link>,
+    /// A command holds the connection (or is connecting).
+    busy: bool,
+    /// The busy command holds a connection.
+    lent: bool,
     last_used: Instant,
     connects: u64,
 }
@@ -77,10 +88,31 @@ struct State {
 /// A client session.
 pub struct Session {
     config: Config,
-    client: redis::Client,
+    tls: Option<Arc<rustls::ClientConfig>>,
     pinned: bool,
     closed: AtomicBool,
     state: Mutex<State>,
+    turn: Condvar,
+}
+
+/// The connection lent to one command; its drop gives the turn back (also on
+/// a panic, which loses the connection).
+struct Turn<'a> {
+    session: &'a Session,
+    link: Option<Link>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut st = self.session.lock();
+        st.busy = false;
+        st.lent = false;
+        if !self.session.is_closed() {
+            st.conn = self.link.take();
+        }
+        drop(st);
+        self.session.turn.notify_one();
+    }
 }
 
 impl std::fmt::Debug for Session {
@@ -111,55 +143,34 @@ fn check_command(args: &[Vec<u8>]) -> Result<()> {
     Ok(())
 }
 
-fn pack(args: &[Vec<u8>], out: &mut Vec<u8>) {
-    let mut cmd = redis::Cmd::new();
-    for a in args {
-        cmd.arg(a.as_slice());
-    }
-    cmd.write_packed_command(out);
-}
-
-/// Sends `packed` and reads `count` replies, within `deadline` for the reads.
-fn exchange(
-    conn: &mut redis::Connection,
-    packed: &[u8],
-    count: usize,
-    timeout: Duration,
-) -> redis::RedisResult<Vec<redis::Value>> {
-    conn.set_write_timeout(Some(timeout))?;
-    conn.send_packed_command(packed)?;
-    let deadline = Instant::now() + timeout;
-    let mut out = Vec::with_capacity(count);
-    while out.len() < count {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline").into());
-        }
-        conn.set_read_timeout(Some(left))?;
-        match conn.recv_response()? {
-            redis::Value::Push { .. } => continue,
-            v => out.push(v),
-        }
-    }
-    Ok(out)
-}
-
 impl Session {
     /// Validates `config` and connects.
     pub fn open(config: Config) -> Result<Session> {
-        let client = config.client()?;
-        let conn = client.get_connection_with_timeout(config.connect_timeout).map_err(connect_error)?;
+        Session::open_until(config, &never)
+    }
+
+    /// Validates `config` and connects, until `stop`.
+    pub fn open_until(config: Config, stop: Stop) -> Result<Session> {
+        let tls = config.tls_client()?;
+        let conn = Link::open(&config, tls.as_ref(), stop)?;
         let session = Session {
             config,
-            client,
+            tls,
             pinned: false,
             closed: AtomicBool::new(false),
-            state: Mutex::new(State { conn: Some(conn), last_used: Instant::now(), connects: 1 }),
+            state: Mutex::new(State {
+                conn: Some(conn),
+                busy: false,
+                lent: false,
+                last_used: Instant::now(),
+                connects: 1,
+            }),
+            turn: Condvar::new(),
         };
         // Without credentials the handshake sends no AUTH, so a server that
         // requires one only says so on the first command: ask now, so that
         // `open` reports it as an authentication failure.
-        match session.command(&[b"PING".to_vec()], None) {
+        match session.command_until(&[b"PING".to_vec()], None, stop) {
             Ok(_) => Ok(session),
             Err(Error::Server { code, message }) if matches!(code.as_str(), "NOAUTH" | "WRONGPASS" | "NOPERM") => {
                 Err(Error::Auth(format!("{code} {message}").trim().to_owned()))
@@ -185,7 +196,8 @@ impl Session {
 
     /// Whether a connection is currently held (it may still turn out dead).
     pub fn is_connected(&self) -> bool {
-        self.lock().conn.is_some()
+        let st = self.lock();
+        st.conn.is_some() || st.lent
     }
 
     /// Whether `close` was called.
@@ -204,47 +216,69 @@ impl Session {
         }
     }
 
-    fn connect(&self) -> Result<redis::Connection> {
-        self.client.get_connection_with_timeout(self.config.connect_timeout).map_err(connect_error)
-    }
-
-    /// Runs one exchange of `count` replies under the lock with the rules above.
-    fn run(&self, packed: &[u8], count: usize, timeout: Option<Duration>) -> Result<Vec<redis::Value>> {
-        if self.is_closed() {
-            return Err(Error::Closed);
-        }
+    /// Waits for the connection's turn, until `stop`.
+    fn take_turn(&self, stop: Stop) -> Result<Turn<'_>> {
         let mut st = self.lock();
+        while st.busy {
+            if stop() {
+                return Err(Error::Cancelled);
+            }
+            st = match self.turn.wait_timeout(st, SLICE) {
+                Ok((g, _)) => g,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
         if self.is_closed() {
             st.conn = None;
             return Err(Error::Closed);
         }
-        let idle_for = st.last_used.elapsed();
-        if let (Some(idle), Some(conn)) = (self.config.idle_check, st.conn.as_mut())
+        st.busy = true;
+        let link = st.conn.take();
+        st.lent = link.is_some();
+        Ok(Turn { session: self, link })
+    }
+
+    /// Runs one exchange of `count` replies with the rules above.
+    fn run(&self, packed: &[u8], count: usize, timeout: Option<Duration>, stop: Stop) -> Result<Vec<redis::Value>> {
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        if stop() {
+            return Err(Error::Cancelled);
+        }
+        let mut turn = self.take_turn(stop)?;
+        let idle_for = self.lock().last_used.elapsed();
+        if let (Some(idle), Some(conn)) = (self.config.idle_check, turn.link.as_mut())
             && idle_for >= idle
         {
             let mut ping = Vec::new();
             pack(&[b"PING".to_vec()], &mut ping);
-            if exchange(conn, &ping, 1, self.config.command_timeout).is_err() || !conn.is_open() {
-                st.conn = None;
+            match conn.exchange(&ping, 1, self.config.command_timeout, stop) {
+                Ok(_) => {}
+                Err(e) => {
+                    turn.link = None;
+                    if matches!(command_error(e), Error::Cancelled) {
+                        return Err(Error::Cancelled);
+                    }
+                }
             }
         }
-        if st.conn.is_none() {
+        if turn.link.is_none() {
             if self.pinned {
                 return Err(Error::WatchLost);
             }
-            let conn = self.connect()?;
-            st.conn = Some(conn);
+            turn.link = Some(Link::open(&self.config, self.tls.as_ref(), stop)?);
+            let mut st = self.lock();
             st.connects += 1;
+            st.lent = true;
         }
-        let conn = st.conn.as_mut().expect("connected above");
-        let result = exchange(conn, packed, count, timeout.unwrap_or(self.config.command_timeout));
-        st.last_used = Instant::now();
-        let keep = match &result {
-            Ok(_) => st.conn.as_ref().is_some_and(|c| c.is_open()),
-            Err(e) => !breaks_connection(e),
-        };
-        if !keep || self.is_closed() {
-            st.conn = None;
+        let conn = turn.link.as_mut().expect("connected above");
+        let result = conn.exchange(packed, count, timeout.unwrap_or(self.config.command_timeout), stop);
+        self.lock().last_used = Instant::now();
+        if let Err(e) = &result
+            && breaks_connection(e)
+        {
+            turn.link = None;
         }
         result.map_err(command_error)
     }
@@ -252,10 +286,15 @@ impl Session {
     /// Sends one command and returns its reply; an error reply is `Err(Server)`.
     /// `timeout` overrides the session's command timeout for this call.
     pub fn command(&self, args: &[Vec<u8>], timeout: Option<Duration>) -> Result<Reply> {
+        self.command_until(args, timeout, &never)
+    }
+
+    /// `command`, until `stop`.
+    pub fn command_until(&self, args: &[Vec<u8>], timeout: Option<Duration>, stop: Stop) -> Result<Reply> {
         check_command(args)?;
         let mut packed = Vec::new();
         pack(args, &mut packed);
-        let mut values = self.run(&packed, 1, timeout)?;
+        let mut values = self.run(&packed, 1, timeout, stop)?;
         Reply::from(values.pop().unwrap_or(redis::Value::Nil)).check()
     }
 
@@ -265,6 +304,17 @@ impl Session {
     /// as a whole (`Err(Server{EXECABORT})`, nothing ran), or a WATCH conflict
     /// aborts it (`aborted`, nothing ran).
     pub fn pipeline(&self, commands: &[Vec<Vec<u8>>], atomic: bool, timeout: Option<Duration>) -> Result<Batch> {
+        self.pipeline_until(commands, atomic, timeout, &never)
+    }
+
+    /// `pipeline`, until `stop`.
+    pub fn pipeline_until(
+        &self,
+        commands: &[Vec<Vec<u8>>],
+        atomic: bool,
+        timeout: Option<Duration>,
+        stop: Stop,
+    ) -> Result<Batch> {
         if commands.len() > MAX_BATCH {
             return Err(Error::InvalidArgument(format!("at most {MAX_BATCH} commands per batch")));
         }
@@ -285,7 +335,7 @@ impl Session {
             pack(&[b"EXEC".to_vec()], &mut packed);
         }
         let count = commands.len() + if atomic { 2 } else { 0 };
-        let values = self.run(&packed, count, timeout)?;
+        let values = self.run(&packed, count, timeout, stop)?;
         let mut replies: Vec<Reply> = values.into_iter().map(Reply::from).collect();
         if !atomic {
             return Ok(Batch { replies, aborted: false });
@@ -322,28 +372,32 @@ impl Session {
     /// on it. Use the returned session for reads and finish with an atomic
     /// `pipeline`; it never reconnects.
     pub fn watch(&self, keys: &[Vec<u8>]) -> Result<Session> {
+        self.watch_until(keys, &never)
+    }
+
+    /// `watch`, until `stop`.
+    pub fn watch_until(&self, keys: &[Vec<u8>], stop: Stop) -> Result<Session> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
         if keys.is_empty() {
             return Err(Error::InvalidArgument("WATCH needs at least one key".into()));
         }
-        let mut watched = Session::open(self.config.clone())?;
+        let mut watched = Session::open_until(self.config.clone(), stop)?;
         watched.pinned = true;
         let mut args = vec![b"WATCH".to_vec()];
         args.extend(keys.iter().cloned());
         let mut packed = Vec::new();
         pack(&args, &mut packed);
-        watched.run(&packed, 1, None)?.pop().map(Reply::from).unwrap_or(Reply::Nil).into_status()?;
+        watched.run(&packed, 1, None, stop)?.pop().map(Reply::from).unwrap_or(Reply::Nil).into_status()?;
         Ok(watched)
     }
 
     /// Closes the session. Returns at once; see the module documentation.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        if let Ok(mut st) = self.state.try_lock() {
-            st.conn = None;
-        }
+        self.lock().conn = None;
+        self.turn.notify_all();
     }
 }
 

@@ -37,6 +37,10 @@ pub enum Error {
     /// The dedicated connection of a WATCH session was lost; the watch is gone
     /// and nothing more is sent on this session.
     WatchLost,
+    /// The caller stopped waiting (Okkama cancellation or `Within`). If the
+    /// command had been sent, it may or may not have run; the connection was
+    /// dropped, since its protocol state is unknown.
+    Cancelled,
 }
 
 impl Error {
@@ -54,6 +58,7 @@ impl Error {
             Error::UnexpectedReply(_) => "unexpected_reply",
             Error::Closed => "closed",
             Error::WatchLost => "watch_lost",
+            Error::Cancelled => "cancelled",
         }
     }
 
@@ -78,13 +83,14 @@ impl Error {
             }
             Error::Closed => "client is closed".into(),
             Error::WatchLost => "the WATCH connection was lost; the watch no longer holds".into(),
+            Error::Cancelled => "cancelled; outcome unknown".into(),
         }
     }
 
     /// True when a command was possibly executed by the server although the
-    /// caller got no reply (`Timeout`, `Disconnected`).
+    /// caller got no reply (`Timeout`, `Disconnected`, `Cancelled`).
     pub fn outcome_unknown(&self) -> bool {
-        matches!(self, Error::Timeout | Error::Disconnected(_))
+        matches!(self, Error::Timeout | Error::Disconnected(_) | Error::Cancelled)
     }
 }
 
@@ -106,6 +112,9 @@ pub(crate) fn server_error(e: &redis::ServerError) -> Error {
 /// Classifies an error from the connection handshake (TCP, TLS, HELLO/AUTH,
 /// SELECT). Nothing of the caller's command was sent at that point.
 pub(crate) fn connect_error(e: redis::RedisError) -> Error {
+    if stopped(&e) {
+        return Error::Cancelled;
+    }
     if let Some(tls) = tls_cause(&e) {
         return Error::Tls(tls);
     }
@@ -131,6 +140,9 @@ pub(crate) fn connect_error(e: redis::RedisError) -> Error {
 
 /// Classifies an error of an established connection while a command was in flight.
 pub(crate) fn command_error(e: redis::RedisError) -> Error {
+    if stopped(&e) {
+        return Error::Cancelled;
+    }
     if e.is_timeout() {
         return Error::Timeout;
     }
@@ -162,6 +174,11 @@ fn io_error(e: &redis::RedisError) -> Option<&std::io::Error> {
     }
     let shared = source.downcast_ref::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()?;
     (**shared).downcast_ref::<std::io::Error>()
+}
+
+/// Whether the caller's stop request ended the I/O.
+fn stopped(e: &redis::RedisError) -> bool {
+    io_error(e).and_then(|io| io.get_ref()).is_some_and(|inner| inner.is::<crate::transport::Stopped>())
 }
 
 fn tls_cause(e: &redis::RedisError) -> Option<String> {

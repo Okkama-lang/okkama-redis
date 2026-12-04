@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Longest accepted timeout or idle interval.
@@ -140,46 +141,51 @@ impl Config {
         Ok(())
     }
 
-    /// A redis-rs client for these settings (no network activity).
-    pub(crate) fn client(&self) -> Result<redis::Client> {
-        use redis::{ConnectionAddr, IntoConnectionInfo, ProtocolVersion, RedisConnectionInfo};
+    /// The rustls client settings for `tls` (no network activity): the CA
+    /// certificates given, or the operating system's roots, and the client
+    /// certificate for mutual TLS. `None` without TLS.
+    pub(crate) fn tls_client(&self) -> Result<Option<Arc<rustls::ClientConfig>>> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         self.validate()?;
-        let addr = match &self.tls {
-            None => ConnectionAddr::Tcp(self.host.clone(), self.port),
-            Some(_) => {
-                ConnectionAddr::TcpTls { host: self.host.clone(), port: self.port, insecure: false, tls_params: None }
+        let Some(tls) = &self.tls else {
+            return Ok(None);
+        };
+        let refused = |what: &str| Error::InvalidConfig(format!("TLS material refused ({what})"));
+        let mut roots = rustls::RootCertStore::empty();
+        match &tls.ca_pem {
+            Some(pem) => {
+                let certs = CertificateDer::pem_slice_iter(pem).collect::<std::result::Result<Vec<_>, _>>();
+                let certs = certs.map_err(|_| refused("CA certificate"))?;
+                if certs.is_empty() {
+                    return Err(refused("CA certificate"));
+                }
+                for cert in certs {
+                    roots.add(cert).map_err(|_| refused("CA certificate"))?;
+                }
             }
-        };
-        let mut redis_info = RedisConnectionInfo::default()
-            .set_db(self.database)
-            .set_protocol(if self.resp3 { ProtocolVersion::RESP3 } else { ProtocolVersion::RESP2 })
-            .set_lib_name("okkama-redis", env!("CARGO_PKG_VERSION"));
-        if let Some(u) = &self.username {
-            redis_info = redis_info.set_username(u);
+            None => {
+                // Certificates the platform cannot parse are skipped; an empty
+                // store makes every handshake fail verification.
+                for cert in rustls_native_certs::load_native_certs().certs {
+                    let _ = roots.add(cert);
+                }
+            }
         }
-        if let Some(p) = &self.password {
-            redis_info = redis_info.set_password(p);
-        }
-        let info = addr
-            .into_connection_info()
-            .map_err(|_| Error::InvalidConfig("address refused".into()))?
-            .set_redis_settings(redis_info);
-        let built = match &self.tls {
-            None => redis::Client::open(info),
-            Some(tls) if tls.ca_pem.is_none() && tls.client_cert_pem.is_none() => redis::Client::open(info),
-            Some(tls) => redis::Client::build_with_tls(
-                info,
-                redis::TlsCertificates {
-                    client_tls: match (&tls.client_cert_pem, &tls.client_key_pem) {
-                        (Some(cert), Some(key)) => {
-                            Some(redis::ClientTlsConfig { client_cert: cert.clone(), client_key: key.clone() })
-                        }
-                        _ => None,
-                    },
-                    root_cert: tls.ca_pem.clone(),
-                },
-            ),
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| refused("protocol versions"))?
+            .with_root_certificates(roots);
+        let config = match (&tls.client_cert_pem, &tls.client_key_pem) {
+            (Some(cert), Some(key)) => {
+                let chain = CertificateDer::pem_slice_iter(cert).collect::<std::result::Result<Vec<_>, _>>();
+                let chain = chain.map_err(|_| refused("client certificate"))?;
+                let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| refused("client key"))?;
+                builder.with_client_auth_cert(chain, key).map_err(|_| refused("client certificate and key"))?
+            }
+            _ => builder.with_no_client_auth(),
         };
-        built.map_err(|e| Error::InvalidConfig(format!("TLS material refused ({})", e.category())))
+        Ok(Some(Arc::new(config)))
     }
 }

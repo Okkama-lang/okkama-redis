@@ -7,7 +7,7 @@
 
 use okkama_redis_core::{Config, Error, Reply, Session, TlsConfig};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 struct Target {
@@ -366,6 +366,123 @@ fn timeout_drops_the_connection_and_the_next_command_reconnects() {
             .unwrap_err();
         assert_eq!(e, Error::Timeout);
         assert!(started.elapsed() < Duration::from_millis(1500));
+    });
+}
+
+/// A stop flag that turns true `after` from now, from a helper thread.
+fn stop_after(after: Duration) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let setter = flag.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        setter.store(true, Ordering::SeqCst);
+    });
+    flag
+}
+
+/// Whether the server still has a connection with this id.
+fn alive(admin: &Session, id: i64) -> bool {
+    let list = cmd(admin, s(&["CLIENT", "LIST", "ID", &id.to_string()]));
+    let text = match list {
+        Reply::Bytes(b) => b,
+        Reply::Status(t) => t.into_bytes(),
+        other => panic!("CLIENT LIST: {other:?}"),
+    };
+    !text.is_empty()
+}
+
+#[test]
+fn a_stop_ends_a_blocking_command_promptly_and_the_server_lets_go() {
+    each("stop-blpop", |t, resp3, p| {
+        let c = open(t, resp3);
+        let admin = open(t, false);
+        let l = format!("{p}queue");
+        let id = client_id(&c);
+        let flag = stop_after(Duration::from_millis(100));
+        let stop = || flag.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let e = c.command_until(&s(&["BLPOP", &l, "5"]), Some(Duration::from_secs(8)), &stop).unwrap_err();
+        let took = started.elapsed();
+        assert_eq!(e, Error::Cancelled);
+        assert!(e.outcome_unknown());
+        // Released within a few slices of the stop request, far from the 5 s wait.
+        assert!(took >= Duration::from_millis(100) && took < Duration::from_millis(600), "{took:?}");
+        // The connection was in the middle of BLPOP: it is dropped, not reused...
+        assert!(!c.is_connected());
+        // ...and closing it ended the BLPOP on the server: nothing is blocked
+        // on the list any more, so a value pushed now stays there.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while alive(&admin, id) {
+            assert!(Instant::now() < deadline, "the server still holds the cancelled connection");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cmd(&admin, s(&["RPUSH", &l, "kept"])).into_int().unwrap(), 1);
+        assert_eq!(cmd(&admin, s(&["LLEN", &l])).into_int().unwrap(), 1);
+        // The next command is a fresh one on a fresh connection.
+        assert_eq!(cmd(&c, s(&["LPOP", &l])).into_maybe_bytes().unwrap(), Some(b"kept".to_vec()));
+        assert_eq!(c.connects(), 2);
+        // A pipeline and a transaction stop the same way.
+        let flag = stop_after(Duration::from_millis(50));
+        let stop = || flag.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let e = c.pipeline_until(&[s(&["PING"]), s(&["BLPOP", &l, "5"])], false, None, &stop).unwrap_err();
+        assert_eq!(e, Error::Cancelled);
+        assert!(started.elapsed() < Duration::from_millis(600), "{:?}", started.elapsed());
+        assert_eq!(cmd(&c, s(&["PING"])).into_status().unwrap(), "PONG");
+        assert_eq!(c.connects(), 3);
+    });
+}
+
+#[test]
+fn a_stop_before_sending_keeps_the_connection() {
+    each("stop-early", |t, resp3, p| {
+        let c = open(t, resp3);
+        let k = format!("{p}k");
+        let e = c.command_until(&s(&["INCR", &k]), None, &|| true).unwrap_err();
+        assert_eq!(e, Error::Cancelled);
+        assert!(c.is_connected());
+        assert_eq!(c.connects(), 1);
+        // Nothing was sent: the counter starts at 1.
+        assert_eq!(cmd(&c, s(&["INCR", &k])).into_int().unwrap(), 1);
+        assert_eq!(c.connects(), 1);
+        cmd(&c, s(&["DEL", &k]));
+    });
+}
+
+#[test]
+fn a_stop_while_waiting_for_the_connection_leaves_the_running_command_alone() {
+    each("stop-turn", |t, resp3, p| {
+        let c = Arc::new(open(t, resp3));
+        let l = format!("{p}empty");
+        let k = format!("{p}k");
+        let running = {
+            let c = c.clone();
+            let l = l.clone();
+            std::thread::spawn(move || c.command(&s(&["BLPOP", &l, "0.6"]), None))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let flag = stop_after(Duration::from_millis(50));
+        let stop = || flag.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let e = c.command_until(&s(&["INCR", &k]), None, &stop).unwrap_err();
+        assert_eq!(e, Error::Cancelled);
+        assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
+        // The BLPOP that held the connection ends normally, on the same connection.
+        assert_eq!(running.join().unwrap().unwrap().into_list().unwrap(), Vec::<Vec<u8>>::new());
+        assert_eq!(c.connects(), 1);
+        assert_eq!(cmd(&c, s(&["EXISTS", &k])).into_int().unwrap(), 0);
+    });
+}
+
+#[test]
+fn a_stop_during_connect_or_watch_ends_it() {
+    each("stop-connect", |t, resp3, _| {
+        let e = Session::open_until(config(t, resp3), &|| true).unwrap_err();
+        assert_eq!(e, Error::Cancelled);
+        let c = open(t, resp3);
+        let e = c.watch_until(&[b"k".to_vec()], &|| true).unwrap_err();
+        assert_eq!(e, Error::Cancelled);
+        assert_eq!(cmd(&c, s(&["PING"])).into_status().unwrap(), "PONG");
     });
 }
 
