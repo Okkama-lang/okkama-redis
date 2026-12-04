@@ -1,7 +1,12 @@
 //! `redis/native`: the ABI-1 surface of okkama-redis.
 //!
 //! Everything that touches the network is `#[native(blocking)]`: it runs on
-//! Okkama's blocking pool, never on the VM thread. The functions here only
+//! Okkama's blocking pool, never on the VM thread, and takes a trailing
+//! `cancel: &Cancel` (docs/extensions.md, #1257). The core checks it between
+//! waits of at most 10 ms: an Okkama cancellation or `Within` limit releases
+//! the caller within one slice. A connection stopped mid-exchange is dropped
+//! (which also ends a BLPOP on the server) and the command is never sent
+//! again. No thread that reads the flag outlives a call. The functions here only
 //! translate arguments into `okkama_redis_core` calls and core errors into
 //! `Failure { code, message }`; the Okkama wrapper (`src/redis.ok`) turns those
 //! into the typed `RedisError` enum.
@@ -9,7 +14,7 @@
 //! Argument conventions: a command is `@@byte` (name first, then arguments);
 //! `timeout_ms` 0 means the connection's command timeout.
 
-use okkama_ext::{Failure, Shared, extension, native, state};
+use okkama_ext::{Cancel, Failure, Shared, extension, native, state};
 use okkama_redis_core::{Batch as CoreBatch, Config, Error, Reply, Session, TlsConfig};
 use std::time::Duration;
 
@@ -62,6 +67,7 @@ fn connect(
     connect_ms: i64,
     command_ms: i64,
     idle_ms: i64,
+    cancel: &Cancel,
 ) -> Result<Connection, Failure> {
     let port = u16::try_from(port).ok().filter(|p| *p > 0).ok_or_else(|| invalid("port must be 1..65535"))?;
     let password = match password {
@@ -80,11 +86,12 @@ fn connect(
     config.connect_timeout = millis(connect_ms, "connect timeout")?;
     config.command_timeout = millis(command_ms, "command timeout")?;
     config.idle_check = if idle_ms == 0 { None } else { Some(millis(idle_ms, "idle check")?) };
-    Session::open(config).map(Connection).map_err(fail)
+    Session::open_until(config, &|| cancel.requested()).map(Connection).map_err(fail)
 }
 
 /// Closes the connection and releases the handle. Returns at once: a command
-/// already running finishes within its deadline, queued ones fail `closed`.
+/// already running finishes within its deadline (or its cancellation), queued
+/// ones fail `closed`.
 #[native(release)]
 fn close(connection: Shared<Connection>) {
     connection.0.close();
@@ -113,20 +120,30 @@ fn finite(value: Option<f64>) -> Result<Option<f64>, Failure> {
     }
 }
 
-fn run(connection: &Connection, command: Vec<Vec<u8>>, timeout_ms: i64) -> Result<Reply, Failure> {
-    connection.0.command(&command, per_call(timeout_ms)?).map_err(fail)
+fn run(connection: &Connection, command: Vec<Vec<u8>>, timeout_ms: i64, cancel: &Cancel) -> Result<Reply, Failure> {
+    connection.0.command_until(&command, per_call(timeout_ms)?, &|| cancel.requested()).map_err(fail)
 }
 
 /// A status reply such as OK or PONG.
 #[native(blocking)]
-fn call_status(connection: Shared<Connection>, command: Vec<Vec<u8>>, timeout_ms: i64) -> Result<String, Failure> {
-    run(&connection, command, timeout_ms)?.into_status().map_err(fail)
+fn call_status(
+    connection: Shared<Connection>,
+    command: Vec<Vec<u8>>,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<String, Failure> {
+    run(&connection, command, timeout_ms, cancel)?.into_status().map_err(fail)
 }
 
 /// An integer reply.
 #[native(blocking)]
-fn call_int(connection: Shared<Connection>, command: Vec<Vec<u8>>, timeout_ms: i64) -> Result<i64, Failure> {
-    run(&connection, command, timeout_ms)?.into_int().map_err(fail)
+fn call_int(
+    connection: Shared<Connection>,
+    command: Vec<Vec<u8>>,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<i64, Failure> {
+    run(&connection, command, timeout_ms, cancel)?.into_int().map_err(fail)
 }
 
 /// An integer or nil.
@@ -135,8 +152,9 @@ fn call_maybe_int(
     connection: Shared<Connection>,
     command: Vec<Vec<u8>>,
     timeout_ms: i64,
+    cancel: &Cancel,
 ) -> Result<Option<i64>, Failure> {
-    run(&connection, command, timeout_ms)?.into_maybe_int().map_err(fail)
+    run(&connection, command, timeout_ms, cancel)?.into_maybe_int().map_err(fail)
 }
 
 /// A string or nil.
@@ -145,20 +163,31 @@ fn call_bytes(
     connection: Shared<Connection>,
     command: Vec<Vec<u8>>,
     timeout_ms: i64,
+    cancel: &Cancel,
 ) -> Result<Option<Vec<u8>>, Failure> {
-    run(&connection, command, timeout_ms)?.into_maybe_bytes().map_err(fail)
+    run(&connection, command, timeout_ms, cancel)?.into_maybe_bytes().map_err(fail)
 }
 
 /// A float or nil.
 #[native(blocking)]
-fn call_float(connection: Shared<Connection>, command: Vec<Vec<u8>>, timeout_ms: i64) -> Result<Option<f64>, Failure> {
-    finite(run(&connection, command, timeout_ms)?.into_maybe_float().map_err(fail)?)
+fn call_float(
+    connection: Shared<Connection>,
+    command: Vec<Vec<u8>>,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<Option<f64>, Failure> {
+    finite(run(&connection, command, timeout_ms, cancel)?.into_maybe_float().map_err(fail)?)
 }
 
 /// An array of strings (nil reads as empty).
 #[native(blocking)]
-fn call_list(connection: Shared<Connection>, command: Vec<Vec<u8>>, timeout_ms: i64) -> Result<Vec<Vec<u8>>, Failure> {
-    run(&connection, command, timeout_ms)?.into_list().map_err(fail)
+fn call_list(
+    connection: Shared<Connection>,
+    command: Vec<Vec<u8>>,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    run(&connection, command, timeout_ms, cancel)?.into_list().map_err(fail)
 }
 
 /// An array of strings with nil elements.
@@ -167,20 +196,31 @@ fn call_maybe_list(
     connection: Shared<Connection>,
     command: Vec<Vec<u8>>,
     timeout_ms: i64,
+    cancel: &Cancel,
 ) -> Result<Vec<Option<Vec<u8>>>, Failure> {
-    run(&connection, command, timeout_ms)?.into_maybe_list().map_err(fail)
+    run(&connection, command, timeout_ms, cancel)?.into_maybe_list().map_err(fail)
 }
 
 /// Pairs flattened to `[k1, v1, k2, v2, ...]` (HGETALL, WITHSCORES).
 #[native(blocking)]
-fn call_pairs(connection: Shared<Connection>, command: Vec<Vec<u8>>, timeout_ms: i64) -> Result<Vec<Vec<u8>>, Failure> {
-    run(&connection, command, timeout_ms)?.into_pairs().map_err(fail)
+fn call_pairs(
+    connection: Shared<Connection>,
+    command: Vec<Vec<u8>>,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    run(&connection, command, timeout_ms, cancel)?.into_pairs().map_err(fail)
 }
 
 /// A SCAN-family reply flattened to `[cursor, items...]`.
 #[native(blocking)]
-fn call_scan(connection: Shared<Connection>, command: Vec<Vec<u8>>, timeout_ms: i64) -> Result<Vec<Vec<u8>>, Failure> {
-    run(&connection, command, timeout_ms)?.into_scan().map_err(fail)
+fn call_scan(
+    connection: Shared<Connection>,
+    command: Vec<Vec<u8>>,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    run(&connection, command, timeout_ms, cancel)?.into_scan().map_err(fail)
 }
 
 /// Sends the commands in one round trip; `atomic` wraps them in MULTI/EXEC.
@@ -190,14 +230,16 @@ fn pipeline(
     commands: Vec<Vec<Vec<u8>>>,
     atomic: bool,
     timeout_ms: i64,
+    cancel: &Cancel,
 ) -> Result<Batch, Failure> {
-    connection.0.pipeline(&commands, atomic, per_call(timeout_ms)?).map(Batch).map_err(fail)
+    let stop = || cancel.requested();
+    connection.0.pipeline_until(&commands, atomic, per_call(timeout_ms)?, &stop).map(Batch).map_err(fail)
 }
 
 /// A dedicated connection with the same settings that WATCHes `keys`.
 #[native(blocking)]
-fn watch(connection: Shared<Connection>, keys: Vec<Vec<u8>>) -> Result<Connection, Failure> {
-    connection.0.watch(&keys).map(Connection).map_err(fail)
+fn watch(connection: Shared<Connection>, keys: Vec<Vec<u8>>, cancel: &Cancel) -> Result<Connection, Failure> {
+    connection.0.watch_until(&keys, &|| cancel.requested()).map(Connection).map_err(fail)
 }
 
 fn reply(batch: &Batch, index: i64) -> Result<Reply, Failure> {
