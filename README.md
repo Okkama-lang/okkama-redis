@@ -13,8 +13,8 @@ no license is granted. Do not add one without his decision.
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (released archives) | `okkama run --ext`, `blade build/run` with `[native]` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1, at revision d79ec7cc4 or later (Okkama #1238, #1257) | **not published yet**, see Install. Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257); no newer host |
+| Okkama / Blade | 0.7.3 (released archives); 0.7.2 for the previous SDK revision | `okkama run --ext`, `blade build/run` with `[native]` |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 (with `okkama-ext-abi`, `okkama-ext-macros` 0.1.0), ABI 1 | **not published yet**, see Install; `native/Cargo.lock` records the candidate packaged from Okkama 09bfbfb6c (#1238 with #1256, #1257). Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257); no newer host |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
 | redis-rs | 1.8.3 (pinned), no features | only its RESP parser, value type and command packing |
 | rustls | 0.23 with the `ring` provider, `rustls-native-certs` 0.8 | TLS; the operating system's roots unless a CA is given |
@@ -42,14 +42,31 @@ allow = ["redis"]
 `blade sync` installs it into `pkg/redis`; `blade build` compiles the extension with
 `cargo build --release --locked` (Rust toolchain required) and `blade run` loads it.
 
-**Until the SDK is published.** `native/Cargo.toml` asks for `okkama-ext = "0.1.0"` as it will be
-on crates.io. Point Cargo at a local SDK checkout in your project's `.cargo/config.toml`
-(outside this repository; nothing here refers to a local path):
+**Until the SDK is published.** `native/Cargo.toml` asks for `okkama-ext = "0.1.0"` from
+crates.io, and `native/Cargo.lock` records the three SDK packages as crates.io packages with the
+checksums of the candidate `.crate` files. Nothing in a project changes: Cargo is pointed at a
+directory source that holds those `.crate` files and the crates.io packages of the lock, made by
+
+```sh
+scripts/sdk-candidate-source.sh DIR_WITH_THE_SDK_CRATES /path/to/sdk-source
+```
+
+which prints the configuration for `$CARGO_HOME/config.toml` (a dedicated, empty `CARGO_HOME`
+is simplest):
 
 ```toml
-[patch.crates-io]
-okkama-ext = { path = "/path/to/okkama/okkama-rs/crates/okkama-ext" }
+[source.crates-io]
+replace-with = "okkama-sdk-candidate"
+
+[source.okkama-sdk-candidate]
+directory = "/path/to/sdk-source"
 ```
+
+`blade build` then runs `cargo build --release --locked` as it will with the published SDK, which
+checks every package against the lock's checksum. A different SDK candidate needs
+`scripts/sdk-candidate-source.sh --refresh-lock` (rewrites the SDK entries of
+`native/Cargo.lock`); once the SDK is on crates.io the configuration goes away, and the lock is
+refreshed once more if the published `.crate` files differ from the candidate.
 
 From a clean checkout of this repository, the whole path (copy into a fresh project as
 `pkg/redis`, `blade sync`, `blade build`, `blade run` of the quickstart, all Okkama suites) is one
@@ -383,15 +400,18 @@ cargo test --manifest-path core/Cargo.toml --locked --test live
 
 # Okkama: a fresh Blade project with this repository copied as pkg/redis;
 # blade sync, blade build, blade run (quickstart), then every tests/*.ok suite
-# with `okkama run -t` on each server and protocol. okkama and blade 0.7.2 on PATH.
-OKKAMA_EXT_SDK=/path/to/okkama/okkama-rs/crates/okkama-ext scripts/okkama-tests.sh
-OKKAMA_EXT_CHECK=1 OKKAMA_EXT_SDK=... scripts/okkama-tests.sh   # with checked ABI views
+# with `okkama run -t` on each server and protocol. okkama and blade 0.7.3 on PATH;
+# until the SDK is published, OKKAMA_EXT_SOURCE is the directory source of Install.
+OKKAMA_EXT_SOURCE=/path/to/sdk-source scripts/okkama-tests.sh
+OKKAMA_EXT_CHECK=1 OKKAMA_EXT_SOURCE=... scripts/okkama-tests.sh   # with checked ABI views
 
 scripts/servers-down.sh                   # stop them when done
 ```
 
-`scripts/install-okkama.sh 0.7.2 macos-aarch64 PREFIX` installs a released toolchain after
-checking its `.sha256`.
+`scripts/install-okkama.sh 0.7.3 macos-aarch64 PREFIX` installs a released toolchain after
+checking its `.sha256`. The images are pinned by digest in `scripts/test-env.sh`;
+`OKKAMA_REDIS_TEST_CONTAINER_PREFIX` and `OKKAMA_REDIS_TEST_TARGETS` (names and ports) keep
+parallel runs apart.
 
 What the suites cover: binary values, SET conditions/TTL, counters and typed server errors,
 hashes, lists with blocking pops, sets, sorted sets, SCAN pages and the key stream, raw commands;
@@ -417,15 +437,18 @@ token, no secrets:
 - **extension**: builds the native extension, runs `blade build`/`blade run` and the Okkama suites
   against both servers. **Blocked** by Okkama #1238: it needs `okkama-ext`, which is not
   published and is not vendored here, so the job fails with that reason (never green) until the
-  SDK resolves from crates.io. When it does, `native/Cargo.lock` must be refreshed once (today it
-  records the SDK as a patched path).
+  SDK resolves from crates.io. `native/Cargo.lock` records the SDK candidate's checksums; if the
+  published `.crate` files differ, it is refreshed once (`scripts/sdk-candidate-source.sh
+  --refresh-lock` with the published files).
 
 ## Platforms
 
-- **macOS arm64**: this revision (cancellation, own transport) verified locally: core unit and
-  live tests; a clean Blade project with `pkg/redis` (`blade sync`, `blade build`, `blade run` of
-  the quickstart) and all Okkama suites on Redis 7.4.2 and Valkey 8.1.12 over RESP2 and RESP3,
-  with an Okkama 0.7.3 candidate build and with the released 0.7.2, SDK at d79ec7cc4.
+- **macOS arm64**: this revision verified locally with the released Okkama 0.7.3 and the SDK
+  packaged from Okkama 09bfbfb6c as crates.io packages (directory source, empty `CARGO_HOME`,
+  `env -i`): a clean Blade project with `pkg/redis` (`blade sync`, `blade build`, `blade run` of
+  the quickstart), all Okkama suites on Redis 7.4.2 and Valkey 8.1.12 (arm64 images) over RESP2
+  and RESP3, plain and with `OKKAMA_EXT_CHECK=1`, and the core live tests. The previous SDK
+  revision (d79ec7cc4, by path) was verified with the released 0.7.2.
 - **Linux x86_64**: the core live tests run in CI on Ubuntu 24.04. The extension and Okkama suites
   were verified locally under emulation for the previous revision only (before cancellation):
   the extension cross-compiled for `x86_64-unknown-linux-gnu`, the released Linux 0.7.2 `okkama`

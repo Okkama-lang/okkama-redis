@@ -4,14 +4,15 @@
 # tests/*.ok suite with `okkama run -t` against each server in
 # OKKAMA_REDIS_TEST_TARGETS, over RESP2 and RESP3.
 #
-# Needs `okkama` and `blade` (0.7.2) on PATH, the servers from
-# scripts/servers-up.sh, and the Okkama Rust SDK: until okkama-ext is
-# published, set OKKAMA_EXT_SDK to the okkama-ext crate directory of an Okkama
-# checkout that has it (Okkama #1238); it is wired in with [patch.crates-io] in
-# the generated project's .cargo/config.toml, never in this repository.
+# Needs `okkama` and `blade` (0.7.2 or later) on PATH, the servers from
+# scripts/servers-up.sh, and the Okkama Rust SDK (okkama-ext 0.1.0) from
+# crates.io. Until it is published, set OKKAMA_EXT_SOURCE to a directory
+# source made by scripts/sdk-candidate-source.sh from the SDK's packaged
+# .crate files (Okkama #1238); the generated project's .cargo/config.toml
+# routes crates.io to it. Nothing in this repository refers to it.
 #
 #     . scripts/test-env.sh && scripts/servers-up.sh
-#     OKKAMA_EXT_SDK=/path/to/okkama/okkama-rs/crates/okkama-ext scripts/okkama-tests.sh [suite...]
+#     OKKAMA_EXT_SOURCE=/path/to/sdk-source scripts/okkama-tests.sh [suite...]
 #
 # OKKAMA_REDIS_CHECK_ONLY=1 stops after `blade sync` and type-checks the
 # quickstart and the suites against the installed package (no Cargo, no SDK,
@@ -42,9 +43,10 @@ redis = { path = "../redis", version = "0.1.0" }
 [native]
 allow = ["redis"]
 TOML
-if [[ -n "${OKKAMA_EXT_SDK:-}" ]]; then
+if [[ -n "${OKKAMA_EXT_SOURCE:-}" ]]; then
     mkdir -p .cargo
-    printf '[patch.crates-io]\nokkama-ext = { path = "%s" }\n' "$OKKAMA_EXT_SDK" > .cargo/config.toml
+    printf '[source.crates-io]\nreplace-with = "okkama-sdk-candidate"\n\n[source.okkama-sdk-candidate]\ndirectory = "%s"\n' \
+        "$(cd "$OKKAMA_EXT_SOURCE" && pwd)" > .cargo/config.toml
 fi
 cp "$here/examples/quickstart.ok" src/main.ok
 cp "$here"/tests/*.ok tests/
@@ -59,7 +61,7 @@ if [[ "${OKKAMA_REDIS_CHECK_ONLY:-}" == 1 ]]; then
     exit 0
 fi
 if ! blade build; then
-    echo "::error::blade build failed. If Cargo cannot find okkama-ext: the Okkama Rust SDK is not published yet; set OKKAMA_EXT_SDK (see README, Install)." >&2
+    echo "::error::blade build failed. If Cargo cannot find okkama-ext: the Okkama Rust SDK is not published yet; set OKKAMA_EXT_SOURCE (see README, Install)." >&2
     exit 1
 fi
 lib="$(ls "$PWD"/target/native/redis/extension.* | head -1)"
