@@ -17,7 +17,7 @@ for target in $OKKAMA_REDIS_TEST_TARGETS; do
         echo "$container already running"
         continue
     fi
-    docker rm -f "$container" >/dev/null 2>&1 || true
+    docker rm -f -v "$container" >/dev/null 2>&1 || true
     docker run -d --name "$container" \
         -p "127.0.0.1:$plain:6379" -p "127.0.0.1:$tls:6380" \
         -v "$OKKAMA_REDIS_TEST_CERTS:/certs:ro" \
