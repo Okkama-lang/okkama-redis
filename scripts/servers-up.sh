@@ -12,7 +12,7 @@ for target in $OKKAMA_REDIS_TEST_TARGETS; do
         valkey) image="$OKKAMA_REDIS_TEST_VALKEY_IMAGE"; server=valkey-server; cli=valkey-cli ;;
         *) echo "unknown target $name" >&2; exit 2 ;;
     esac
-    container="okkama-redis-test-$name"
+    container="$OKKAMA_REDIS_TEST_CONTAINER_PREFIX-$name"
     if [[ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || true)" == true ]]; then
         echo "$container already running"
         continue
