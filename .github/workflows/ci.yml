@@ -53,7 +53,7 @@ jobs:
         run: scripts/servers-down.sh
 
   okkama:
-    name: Okkama sources with released Okkama/Blade (fmt, check via a clean Blade project, README)
+    name: Okkama sources with released Okkama/Blade (fmt, lint, check via a clean Blade project, README)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -64,6 +64,12 @@ jobs:
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Format
         run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok
+      - name: Lint (any output fails)
+        run: |
+          for file in src/redis.ok src/native.ok; do
+            out="$(okkama lint "$file" 2>&1)"
+            if [ -n "$out" ]; then echo "$out"; exit 1; fi
+          done
       - name: Package module
         run: okkama check src/redis.ok
       - name: README quickstart is examples/quickstart.ok
