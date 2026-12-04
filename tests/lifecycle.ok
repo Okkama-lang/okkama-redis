@@ -53,6 +53,29 @@ object Popper {
     }
 }
 
+// Watches the server's side of a connection.
+object Departure {
+    Departure();
+
+    // Whether the server dropped connection id within about a second (CLIENT LIST, every 10 ms).
+    async gone(admin is Client, id is int) is bool {
+        let clock = SystemClock();
+        let seen = Atomic(false);
+        for 0..100 -> i {
+            if !seen.value() {
+                let listed = await admin.command(Command("CLIENT", ["LIST", "ID", id.string()]));
+                if (listed.value(0) else Value(data: [])).bytes().size() == 0 {
+                    seen.replace(true);
+                }
+                else {
+                    await clock.wait(Duration(seconds: rat(1, 100)));
+                }
+            }
+        }
+        seen.value();
+    }
+}
+
 async test "authentication failures name no secret" {
     let server = Server();
     let missing = try {
@@ -299,19 +322,16 @@ async test "concurrent tasks share one client" {
     test.is(await client.delete([key]), 1);
 }
 
-async test "cancelling a running command waits for it, and a pop may already have happened" {
+async test "cancelling a blocking pop releases the caller at once, and the server lets go" {
     let server = Server();
     let client = await server.client();
     let admin = await server.client();
     let key = server.key("cancel");
-    let clock = SystemClock();
-    let started = server.now();
-    let job = spawn Popper().run(client, key, Duration(seconds: rat(4, 5)));
-    await clock.wait(Duration(seconds: rat(1, 10)));
+    let id = (await client.command(Command("CLIENT", ["ID"]))).int(0);
+    let job = spawn Popper().run(client, key, Duration(seconds: 5.rat()));
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    let cancelled_at = server.now();
     job.cancel();
-    // The server still holds the BLPOP: a value pushed now is popped by it.
-    await clock.wait(Duration(seconds: rat(1, 10)));
-    await admin.list_push_back(key, ["lost"]);
     let outcome = try {
         await job;
         "value";
@@ -319,42 +339,54 @@ async test "cancelling a running command waits for it, and a pop may already hav
     catch e is Cancelled {
         "cancelled";
     };
+    let released = server.now() - cancelled_at;
     test.is(outcome, "cancelled");
-    // The value left the list, but nobody received it.
-    test.is(await admin.list_size(key), 0);
-    // The native call ran to its end, so the connection is intact.
-    test.ok(client.connected());
+    // The native call sees the cancellation within a 10 ms slice; far from the 5 s wait.
+    test.ok(released < 1000);
+    // The connection was in the middle of BLPOP, so it was dropped; that ended
+    // the BLPOP on the server, and a value pushed now stays in the list.
+    test.ok(await Departure().gone(admin, id));
+    await admin.list_push_back(key, ["kept"]);
+    test.is(await admin.list_size(key), 1);
+    // The next command reconnects; nothing is resent.
     test.is(await client.ping(), "PONG");
-    test.is(client.connects(), 1);
-    test.ok(server.now() - started >= 200);
+    test.is(client.connects(), 2);
+    test.ok(client.connected());
+    test.is(await admin.delete([key]), 1);
 }
 
-async test "a cancelled command without a reply ends at its own deadline" {
+async test "cancelling a command that waits for its turn leaves the running one alone" {
     let server = Server();
     let client = await server.client();
-    let started = server.now();
-    let job = spawn Popper().run(client, server.key("cancel-empty"), Duration(seconds: rat(1, 2)));
+    let key = server.key("turn");
+    let running = spawn Popper()
+        .run(client, server.key("turn-empty"), Duration(seconds: rat(3, 5)));
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    let queued = spawn Bumper().run(client, key, 1);
     await SystemClock().wait(Duration(seconds: rat(1, 20)));
-    job.cancel();
+    let cancelled_at = server.now();
+    queued.cancel();
     let outcome = try {
-        await job;
-        "value";
+        await queued;
+        "ran";
     }
     catch e is Cancelled {
         "cancelled";
     };
     test.is(outcome, "cancelled");
-    // Cancellation cannot interrupt the blocking call: it settles when BLPOP's wait ends.
-    test.ok(server.now() - started >= 450);
-    test.is(await client.ping(), "PONG");
+    test.ok(server.now() - cancelled_at < 400);
+    // The BLPOP holding the connection ends normally at its wait, on the same connection.
+    test.ok(await running == Maybe<Popped>.none);
+    test.is(client.connects(), 1);
+    test.is(await client.exists([key]), 0);
 }
 
-async test "Within gives TimedOut only after the native command has settled" {
+async test "Within ends a blocking command at its limit" {
     let server = Server();
     let client = await server.client();
     let started = server.now();
     let bounded is Within<Maybe<Popped>> = Within(
-        origin: client.list_wait_pop_front([server.key("within")], Duration(seconds: rat(1, 2))),
+        origin: client.list_wait_pop_front([server.key("within")], Duration(seconds: 5.rat())),
         limit: Duration(seconds: rat(1, 10)),
         clock: SystemClock()
     );
@@ -367,6 +399,8 @@ async test "Within gives TimedOut only after the native command has settled" {
     };
     test.is(outcome, "timed out");
     let took = server.now() - started;
-    test.ok(took >= 450);
+    test.ok(took >= 100);
+    test.ok(took < 1000);
     test.is(await client.ping(), "PONG");
+    test.is(client.connects(), 2);
 }
