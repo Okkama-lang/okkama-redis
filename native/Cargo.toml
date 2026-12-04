@@ -23,3 +23,6 @@ okkama-redis-core = { path = "../core" }
 [profile.release]
 # Panics must unwind: the SDK turns them into OKK_PANIC.
 panic = "unwind"
+# With no debug info at all, the macOS linker of Xcode 27 writes a dylib that
+# dyld refuses ("mis-aligned LINKEDIT string pool"); line tables avoid it.
+debug = "line-tables-only"
