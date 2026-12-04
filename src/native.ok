@@ -1,7 +1,9 @@
 module redis/native;
 
 // The native surface of okkama-redis (Rust, ABI 1). Use the wrapper module
-// redis instead: it owns release and maps failures to RedisError.
+// redis instead: it owns release and maps failures to RedisError. Every async
+// call sees cancellation within about 10 ms; a connection stopped mid-command
+// is dropped.
 
 // One connection (an ordinary client or a WATCH session); Client and Watch own their release.
 native object Connection;
@@ -26,7 +28,7 @@ native async connect(
     idle_ms is int
 ) is Connection;
 
-// Closes the connection at once; a command already running finishes within its deadline.
+// Closes the connection at once; a command already running finishes within its deadline or at its cancellation.
 native close(connection is Connection) is void;
 
 // Whether a connection is held now.

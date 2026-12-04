@@ -1,8 +1,8 @@
 # okkama-redis
 
 Redis and Valkey client for [Okkama](https://github.com/Okkama-lang/okkama): a Blade package
-(`redis`) with a native extension (C ABI 1, Rust SDK `okkama-ext`) over the synchronous API of
-[redis-rs](https://github.com/redis-rs/redis-rs).
+(`redis`) with a native extension (C ABI 1, Rust SDK `okkama-ext`): synchronous Rust that owns
+its socket and uses the RESP parser of [redis-rs](https://github.com/redis-rs/redis-rs).
 
 Status: 0.1.0, work in progress on branch `work/redis-package`. Not released, not tagged.
 
@@ -14,9 +14,10 @@ no license is granted. Do not add one without his decision.
 | Component | Version | Notes |
 |---|---|---|
 | Okkama / Blade | 0.7.2 (released archives) | `okkama run --ext`, `blade build/run` with `[native]` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1 (Okkama #1238, commit d208221d1) | **not published yet**, see Install |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1, at revision d79ec7cc4 or later (Okkama #1238, #1257) | **not published yet**, see Install. Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257); no newer host |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
-| redis-rs | 1.8.3 (pinned), features `tls-rustls` only | rustls 0.23 with the `ring` provider |
+| redis-rs | 1.8.3 (pinned), no features | only its RESP parser, value type and command packing |
+| rustls | 0.23 with the `ring` provider, `rustls-native-certs` 0.8 | TLS; the operating system's roots unless a CA is given |
 | Redis | 7.4.2 | tested; any Redis ≥ 6 should work (RESP3 needs ≥ 6) |
 | Valkey | 8.1.12 | tested |
 
@@ -216,6 +217,10 @@ Everything the package throws is `RedisError`. The case says what is known about
 | `not_utf8(offset)`, `not_a_number(text)` | (reading a `Value`) | value is not text / not a number |
 | `failed(code, message)` | - | any other native failure |
 
+A cancelled call (`future.cancel()`, `Within`, `Before`) throws Okkama's `Cancelled` or
+`TimedOut`, not a `RedisError`. Its outcome is **unknown**, as for `timeout`; see
+[cancellation](#cancellation).
+
 Messages never contain the password, the client key or command arguments. Native failures are
 `NativeFailure` with domain `redis/native`; the wrapper translates every one of them.
 
@@ -224,9 +229,10 @@ Messages never contain the password, the client key or command arguments. Native
 **One connection per client.** Commands of one `Client` run one at a time (a lock in the
 extension); concurrent Okkama tasks share it in turn. For parallelism open several clients.
 
-**Deadlines.** `connect_timeout` bounds TCP, TLS, HELLO/AUTH and SELECT. `command_timeout` bounds
-each command or batch from writing to its last reply (the write uses it as a socket timeout,
-the replies share one deadline). `list_wait_pop_front` uses `wait + command_timeout`.
+**Deadlines.** `connect_timeout` bounds DNS, TCP, TLS, HELLO/AUTH and SELECT. `command_timeout`
+bounds each command or batch from writing to its last reply (one deadline for the write and all
+replies; the socket waits in 10 ms slices against it). `list_wait_pop_front` uses
+`wait + command_timeout`.
 
 **After a timeout or a broken connection** the command's outcome is unknown: the server may or
 may not have executed it. The connection is dropped, the error is thrown, and **the command is
@@ -252,26 +258,57 @@ through `Watch`, and `commit` runs MULTI/EXEC on that connection. `none` means a
 changed and nothing ran. A watch session never reconnects: once its connection breaks, the watch
 is gone and every later call throws `watch_lost`. It closes on scope exit.
 
-**Close** returns at once. A command already running finishes (bounded by its deadline) and its
-connection is then dropped; commands not yet started throw `closed`. Release of the native
-handle is deterministic (`destroy`).
+**Close** returns at once. A command already running finishes (bounded by its deadline, or ended
+by its cancellation) and its connection is then dropped; commands not yet started throw `closed`.
+Release of the native handle is deterministic (`destroy`).
 
-**Blocking calls, other tasks, cancellation.** Every network operation is an ABI-1 async native
+**Blocking calls, other tasks.** Every network operation is an ABI-1 async native
 (`#[native(blocking)]`): Okkama runs it on its blocking pool (Tokio `spawn_blocking`), not on the
 VM thread. Other tasks keep running meanwhile (tested: a 20 ms ticker keeps ticking during a
-600 ms BLPOP). But ABI 1 cannot interrupt a running native call, and the SDK does not let a
-blocking function see the cancellation flag (Okkama #1257). Therefore:
+600 ms BLPOP).
 
-- `future.cancel()` on a running command, or `Within`/`Before` around it, settle only when the
-  native call returns: at its reply or at its deadline (`command_timeout`, or the BLPOP wait).
-  Tested: cancelling a 500 ms BLPOP after 50 ms throws `Cancelled` after ~500 ms; `Within` with
-  100 ms throws `TimedOut` after ~500 ms. Keep `command_timeout` as short as the latency you can
-  afford to wait on cancellation.
-- Until then the command is live on the server. A cancelled command may have run; a cancelled
-  pop may have removed a value that nobody receives (tested). Treat cancellation like `timeout`:
-  outcome unknown.
-- The connection is in a defined state afterwards: if the call got its reply, the connection is
-  intact and reused; if it hit its deadline, it was dropped and the next command reconnects.
+<a id="cancellation"></a>**Cancellation.** Every network operation takes the SDK's cancellation
+flag (`cancel: &Cancel`, Okkama #1257) and the core checks it between waits of at most 10 ms:
+while waiting for the client's connection, while connecting (DNS and TCP on a helper thread, TLS,
+HELLO/AUTH) and while sending and reading. So `future.cancel()` on a running command, or
+`Within`/`Before` around it, releases the caller within about one slice, whatever the deadline.
+Measured on macOS arm64 against local Redis: a 5 s BLPOP cancelled after 100 ms threw `Cancelled`
+0.1-11 ms after `cancel()` (10 runs, median about 2.6 ms); `Within` with 100 ms threw `TimedOut`
+after 105-109 ms. Tested: a cancelled BLPOP is released within a second, with a 5 s wait.
+
+- **A cancelled command's outcome is unknown**, as after `timeout`: the server may have run it.
+  The package never sends it again.
+- **The connection is never reused in an unknown state.** A cancellation that arrives before
+  anything was sent (for example while the call waits for another task's command) sends nothing
+  and keeps the connection. A cancellation during the exchange drops the connection, and the next
+  command reconnects (`connects()` grows by one).
+- **Dropping the connection ends a blocking command on the server.** The socket is closed, so the
+  server stops holding the cancelled BLPOP; a value pushed afterwards stays in the list (tested,
+  by watching the connection leave `CLIENT LIST`).
+
+**Known gap: a cancelled pop can lose its value.** `list_pop_front`/`list_pop_back` (LPOP/RPOP),
+`take` (GETDEL) and `list_wait_pop_front` (BLPOP) remove the value on the server when they run.
+If the call is cancelled after the server ran it but before the program received the reply, the
+host discards the result, and the value is gone: neither in Redis nor in the program. For BLPOP
+the window is from the moment a value arrives until the server sees the connection close. The
+Okkama SDK does not yet offer a way for the extension to give a discarded value back (planned:
+Okkama #1290); until it ships, the package cannot close this window. Do not cancel or bound
+these calls with `Within` when every value must be processed, or use the reliable-queue pattern
+with LMOVE/BLMOVE: move the value atomically to a processing list, handle it, then remove it
+from there. A cancelled move leaves the value in the processing list, where a recovery step finds
+it. The package has no typed action for LMOVE/BLMOVE yet; send them with `command`:
+
+```okkama
+// Waits up to 5 s for a job; the server moves it to jobs:processing atomically.
+let moved = await client.command(
+    Command("BLMOVE", ["jobs", "jobs:processing", "LEFT", "RIGHT", "5"])
+);
+if moved.kind(0) != "nil" {
+    let job = (moved.value(0) else Value(data: [])).string();
+    // ... handle job, then acknowledge it:
+    await client.command(Command("LREM", ["jobs:processing", "1", job]));
+}
+```
 
 ## Support boundaries
 
@@ -279,7 +316,7 @@ blocking function see the cancellation flag (Okkama #1257). Therefore:
 |---|---|
 | Standalone Redis / Valkey, TCP, TLS (verified, mutual TLS optional), AUTH, ACL users, RESP2/RESP3, logical databases | supported, tested |
 | Pub/Sub (SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE) | **not supported**: refused before sending (PUBLISH can be sent with `command`, untested) |
-| Streams (XADD, XREAD, consumer groups) | **not provided** as typed actions and **not tested**; simple stream commands can be sent with `command` at your own risk, blocking XREAD has the cancellation limits above |
+| Streams (XADD, XREAD, consumer groups) | **not provided** as typed actions and **not tested**; simple stream commands can be sent with `command` at your own risk; a cancelled XREAD/XREADGROUP has an unknown outcome like any other command |
 | Sentinel | **not supported** |
 | Cluster | **not supported**: `MOVED`/`ASK`/`CROSSSLOT` surface as `server` errors |
 | Unix sockets | not supported |
@@ -288,29 +325,34 @@ blocking function see the cancellation flag (Okkama #1257). Therefore:
 | Infinite sorted-set scores | Okkama floats are finite: reading `inf` throws `unexpected_reply` / `not_a_number` |
 | Disabling certificate verification | not possible by design |
 | Connection pooling | not provided (one connection per `Client`) |
+| LMOVE / BLMOVE | no typed action yet; send with `command` (see the reliable-queue pattern above) |
 
-## Design: why redis-rs, synchronously
+## Design: own socket, redis-rs's parser, synchronously
 
-- **redis-rs 1.8.3** (BSD-3-Clause): the reference Rust client, maintained, supports RESP2 and
-  RESP3, ACL `AUTH user pass` and HELLO, database selection, rustls with system roots or a custom
-  CA plus mutual TLS, and Valkey (same protocol; both tested). Its `Value` type covers RESP3, so
-  the package normalises replies itself (`core/src/reply.rs`) and both protocols give the same
-  results. Its error type distinguishes server error codes from I/O errors.
-- **Synchronous API, no async runtime in the extension.** ABI 1's async exports already run
-  `execute` on Okkama's blocking pool and cannot be interrupted; an async client (redis-rs `aio`,
-  `fred`, valkey-glide) would need its own Tokio runtime inside the library, which does not share
-  Okkama's reactor and still has to block `execute` until done. The synchronous client gives the
-  same scheduling with fewer dependencies, and its socket timeouts make every deadline hard. A
-  handle-and-poll design (start an operation, then poll it from Okkama in short slices) could
-  release a cancelled caller sooner; it is not used yet because the SDK route for this belongs in
-  the SDK (#1257) and the deadline already bounds the wait.
+- **redis-rs 1.8.3** (BSD-3-Clause), features off: the reference Rust implementation of RESP2 and
+  RESP3. The package uses its parser (`redis::Parser`), its `Value` type (which covers RESP3, so
+  the package normalises replies itself in `core/src/reply.rs` and both protocols give the same
+  results) and its command packing. Valkey speaks the same protocol (both tested).
+- **Own socket and handshake** (`core/src/transport.rs`). The synchronous redis-rs connection
+  hides its socket, so a blocked read could only end at its deadline. The package opens the TCP
+  connection itself, runs rustls over it, and sends the handshake (HELLO 3 with AUTH, or AUTH,
+  then SELECT and CLIENT SETINFO) in one round trip. Every read and write waits in 10 ms slices
+  and checks the deadline and the cancellation flag between them; a slice that times out consumes
+  nothing, so TLS and the parser never see it. No helper thread polls the flag: the blocking-pool
+  thread does, and returns. DNS and TCP connect, which cannot be interrupted, run on a short-lived
+  helper thread that never sees the flag and closes what it opened if nobody waits any more.
+- **Synchronous, no async runtime in the extension.** ABI 1's async exports already run
+  `execute` on Okkama's blocking pool; an async client (redis-rs `aio`, `fred`, valkey-glide)
+  would need its own Tokio runtime inside the library, which does not share Okkama's reactor and
+  still has to block `execute` until done.
 - **rustls (ring)** instead of native-tls/OpenSSL: no system TLS library to link, the same
-  verification on macOS and Linux, and no "insecure" feature compiled in.
-- Weight: 91 crates in `native/Cargo.lock` (redis-rs brings `url`/`idna`), a 2.6 MB extension on
-  macOS arm64. `fred` and valkey-glide were rejected for being async-only or much heavier.
-- **Own lifecycle layer** (`core/src/session.rs`) instead of redis-rs reconnect helpers: those are
-  async-only, and the package must guarantee that a failed command is never resent and that a
-  WATCH connection never silently reconnects.
+  verification on macOS and Linux, and no "insecure" switch. System roots come from
+  `rustls-native-certs`; a CA in `Options` replaces them.
+- Weight: about 90 crates in `native/Cargo.lock` (redis-rs brings `url`/`idna`). `fred` and
+  valkey-glide were rejected for being async-only or much heavier.
+- **Own lifecycle layer** (`core/src/session.rs`): a failed or cancelled command is never resent,
+  a connection in an unknown protocol state is never reused, and a WATCH connection never
+  silently reconnects.
 
 ## Layout
 
@@ -319,7 +361,7 @@ blocking function see the cancellation flag (Okkama #1257). Therefore:
 | `src/redis.ok` | the public Okkama module |
 | `src/native.ok` | native declarations (`redis/native`) |
 | `native/` | the cdylib: SDK glue only |
-| `core/` | Rust session/error/reply logic over redis-rs, with its own unit and live tests; no SDK |
+| `core/` | Rust transport (socket, TLS, handshake), session, error and reply logic, with its own unit and live tests; no SDK |
 | `tests/*.ok` | Okkama suites (commands, batches, lifecycle) |
 | `examples/quickstart.ok` | the README quickstart |
 | `scripts/` | test servers, certificates, toolchain install, test runner, README check |
@@ -357,7 +399,10 @@ pipelines with error replies, transactions (runtime error, EXECABORT), WATCH com
 AUTH and ACL failures without secrets in messages, verified TLS (wrong CA, system roots, host-name
 mismatch, mutual TLS), connect failures, timeouts with reconnect, killed connections with and
 without the idle check, close, a concurrent ticker during a slow command, eight tasks sharing a
-client, cancellation and `Within` around a blocked command.
+client, cancellation and `Within` releasing a blocked command within a slice (the server lets go
+of a cancelled BLPOP, the next command reconnects), cancellation of a command waiting for its turn.
+The core live tests cover the same stops in Rust (before sending, while waiting for the
+connection, during BLPOP, a pipeline, connect and WATCH).
 
 ## CI
 
@@ -367,7 +412,7 @@ token, no secrets:
 - **core** (Ubuntu x86_64): `cargo fmt --check` (core, native), clippy `-D warnings`,
   `--locked` build, unit tests, live tests against Redis and Valkey containers over RESP2/RESP3.
 - **okkama**: installs released Okkama 0.7.2 (checksum verified), `okkama fmt --check`,
-  `okkama check`, README/quickstart identity, and a clean Blade project that installs a copy of
+  `okkama lint` (any output fails), `okkama check`, README/quickstart identity, and a clean Blade project that installs a copy of
   this repository as `pkg/redis`, runs `blade sync` and type-checks the quickstart and all suites.
 - **extension**: builds the native extension, runs `blade build`/`blade run` and the Okkama suites
   against both servers. **Blocked** by Okkama #1238: it needs `okkama-ext`, which is not
@@ -377,13 +422,13 @@ token, no secrets:
 
 ## Platforms
 
-- **macOS arm64**: verified locally end to end with the released 0.7.2 archive: core live tests;
-  a clean Blade project with `pkg/redis` (`blade sync`, `blade build`, `blade run` of the
-  quickstart); all Okkama suites on Redis 7.4.2 and Valkey 8.1.12 over RESP2 and RESP3, also with
-  `OKKAMA_EXT_CHECK=1`.
+- **macOS arm64**: this revision (cancellation, own transport) verified locally: core unit and
+  live tests; a clean Blade project with `pkg/redis` (`blade sync`, `blade build`, `blade run` of
+  the quickstart) and all Okkama suites on Redis 7.4.2 and Valkey 8.1.12 over RESP2 and RESP3,
+  with an Okkama 0.7.3 candidate build and with the released 0.7.2, SDK at d79ec7cc4.
 - **Linux x86_64**: the core live tests run in CI on Ubuntu 24.04. The extension and Okkama suites
-  were verified locally only under emulation: the extension cross-compiled for
-  `x86_64-unknown-linux-gnu` (rustc 1.99 in an arm64 container; rustc itself crashes under QEMU),
-  then the released Linux 0.7.2 `okkama` ran the quickstart and all suites against both servers
-  and protocols in an emulated amd64 container (`blade sync` there, `okkama run --ext` instead of
-  `blade build`). A native Linux x86_64 run of `blade build`/`blade run` waits for the CI job above.
+  were verified locally under emulation for the previous revision only (before cancellation):
+  the extension cross-compiled for `x86_64-unknown-linux-gnu`, the released Linux 0.7.2 `okkama`
+  ran the quickstart and all suites against both servers and protocols in an emulated amd64
+  container. This revision has not been run there; a native Linux x86_64 run of
+  `blade build`/`blade run` waits for the CI job above.

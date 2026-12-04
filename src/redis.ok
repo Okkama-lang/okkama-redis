@@ -14,6 +14,14 @@ module redis;
 // (RedisError.timeout, RedisError.disconnected): it may or may not have run.
 // The package never sends it again. The connection is dropped, and the next
 // command connects anew before it is sent. A WATCH session never reconnects.
+//
+// Cancelling a command (future.cancel(), Within, Before) releases the caller
+// within about 10 ms, whatever the deadline. Its outcome is unknown, as after a
+// timeout; a connection stopped mid-command is dropped, which also ends a
+// BLPOP on the server. Known gap until the SDK can give a discarded value back
+// (Okkama #1290): a cancelled pop (list_pop_front, list_pop_back, take,
+// list_wait_pop_front) may lose the value it removed. Where every value
+// matters, move values with LMOVE/BLMOVE (via command) to a processing list.
 
 import "native" as rn;
 import "encoding/utf" take Utf8Encoded, Utf8Decoded, InvalidUtf8;
@@ -805,7 +813,8 @@ object Client {
         await self.set(key, self.encoded(value), when, ttl);
     }
 
-    // GETDEL: the value, removing the key; none for a missing key.
+    // GETDEL: the value, removing the key; none for a missing key. If the call
+    // is cancelled after the server ran it, the value is lost (see the module comment).
     async take(key is string) is Maybe<Value> {
         await self.wire().value([self.encoded("GETDEL"), self.encoded(key)]);
     }
@@ -952,12 +961,14 @@ object Client {
         await self.wire().int([self.encoded("RPUSH"), self.encoded(key)] + self.encoded(values));
     }
 
-    // LPOP: the first value, none for an empty list.
+    // LPOP: the first value, none for an empty list. If the call is cancelled
+    // after the server ran it, the value is lost (see the module comment).
     async list_pop_front(key is string) is Maybe<Value> {
         await self.wire().value([self.encoded("LPOP"), self.encoded(key)]);
     }
 
-    // RPOP: the last value, none for an empty list.
+    // RPOP: the last value, none for an empty list. If the call is cancelled
+    // after the server ran it, the value is lost (see the module comment).
     async list_pop_back(key is string) is Maybe<Value> {
         await self.wire().value([self.encoded("RPOP"), self.encoded(key)]);
     }
@@ -981,7 +992,9 @@ object Client {
 
     // BLPOP: waits up to wait (millisecond precision, at least 1 ms) for a
     // value at the front of the first non-empty list; none when the wait ends.
-    // The command deadline is wait plus command_timeout.
+    // The command deadline is wait plus command_timeout. Cancelling releases the
+    // caller at once and ends the BLPOP on the server, but a value the server
+    // popped just before is lost (see the module comment).
     async list_wait_pop_front(keys is @string, wait is Duration) is Maybe<Popped> {
         let ms = self.millis(wait);
         confirm ms > 0 else throw RedisError.invalid_argument("wait must be at least 1 ms");
