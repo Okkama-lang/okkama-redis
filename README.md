@@ -6,15 +6,14 @@ its socket and uses the RESP parser of [redis-rs](https://github.com/redis-rs/re
 
 Status: 0.1.0, work in progress on branch `work/redis-package`. Not released, not tagged.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does,
-no license is granted. Do not add one without his decision.
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
 | Okkama / Blade | 0.7.3 (released archives); 0.7.2 for the previous SDK revision | `okkama run --ext`, `blade build/run` with `[native]` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 (with `okkama-ext-abi`, `okkama-ext-macros` 0.1.0), ABI 1 | **not published yet**, see Install; `native/Cargo.lock` records the candidate packaged from Okkama release/074 at 183536218 (#1238 with LICENSE in each crate, #1256, #1257, #1289, #1290, #1301, #1324, #1325, #1326); see [docs/verification.md](docs/verification.md). Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257); no newer host |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 (with `okkama-ext-abi`, `okkama-ext-macros` 0.1.0), ABI 1 | **not published yet**, see Install; `native/Cargo.lock` records the candidate packaged from Okkama `31325422a` (the SDK under MIT OR Apache-2.0, LICENSE-MIT and LICENSE-APACHE in each crate; PR #1342 into release/074), checksums `033bca71…c4ff` (`okkama-ext`), `c533945a…da04` (`okkama-ext-abi`), `b1371e19…141f2b` (`okkama-ext-macros`); the runs below used 183536218 (#1238, #1256, #1257, #1289, #1290, #1301, #1324, #1325, #1326); see [docs/verification.md](docs/verification.md). Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257); no newer host |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
 | redis-rs | 1.8.3 (pinned), no features | only its RESP parser, value type and command packing |
 | rustls | 0.23 with the `ring` provider, `rustls-native-certs` 0.8 | TLS; the operating system's roots unless a CA is given |
@@ -445,7 +444,7 @@ token, no secrets:
 
 ## Platforms
 
-- **macOS arm64**: this revision verified locally (CANDIDATE run, see
+- **macOS arm64**: verified locally on the previous lock (CANDIDATE run, see
   [docs/verification.md](docs/verification.md)) with the released Okkama 0.7.3 and the SDK
   packaged from Okkama release/074 at 183536218 as crates.io packages (directory source, empty
   `CARGO_HOME`, `env -i`): a clean Blade project with `pkg/redis` (`blade sync`, `blade build`,
@@ -458,3 +457,24 @@ token, no secrets:
   ran the quickstart and all suites against both servers and protocols in an emulated amd64
   container. This revision has not been run there; a native Linux x86_64 run of
   `blade build`/`blade run` waits for the CI job above.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The native library is built from `native/` and `core/` together with the Rust crates pinned in
+`native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from the SDK revision whose
+checksums `native/Cargo.lock` records (Okkama `31325422a`, #1238) on; SDK revisions before it,
+such as d79ec7cc4 and 183536218, were GPL-3.0-only.
