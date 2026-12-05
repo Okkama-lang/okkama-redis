@@ -307,9 +307,10 @@ after 105-109 ms. Tested: a cancelled BLPOP is released within a second, with a 
 `take` (GETDEL) and `list_wait_pop_front` (BLPOP) remove the value on the server when they run.
 If the call is cancelled after the server ran it but before the program received the reply, the
 host discards the result, and the value is gone: neither in Redis nor in the program. For BLPOP
-the window is from the moment a value arrives until the server sees the connection close. The
-Okkama SDK does not yet offer a way for the extension to give a discarded value back (planned:
-Okkama #1290); until it ships, the package cannot close this window. Do not cancel or bound
+the window is from the moment a value arrives until the server sees the connection close; a
+`Within` whose limit falls just as a value arrives loses it in about a third of the rounds
+(docs/verification.md). The SDK candidate has `Taken<T>` (Okkama #1290) for giving a discarded
+value back; this package does not use it yet, so the window stays open. Do not cancel or bound
 these calls with `Within` when every value must be processed, or use the reliable-queue pattern
 with LMOVE/BLMOVE: move the value atomically to a processing list, handle it, then remove it
 from there. A cancelled move leaves the value in the processing list, where a recovery step finds

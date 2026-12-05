@@ -4,6 +4,46 @@ Runs of this package against a given Okkama host and Rust SDK. A CANDIDATE run u
 not published yet; before the release only what gets a different input (another SDK archive,
 another host build) or was not checked on the final host is repeated.
 
+## host 0.7.4 candidate 54f9821b4, Packages 47511766886, macOS arm64 (2026-12-05)
+
+A repeat of the host-dependent checks on the 0.7.4 candidate host. The SDK archives are the same
+as in the CANDIDATE run below (not repacked; sha256 checked again), so the Rust core, the `.crate`
+hashes and LICENSE are not repeated.
+
+| Input | Value |
+|---|---|
+| Host | Okkama release/074 at `54f9821b4fe67c15a02775acc302229247e8301a`, Packages run https://github.com/Okkama-lang/okkama/actions/runs/47511766886 (artifacts only, no release): `okkama-0.7.4-nightly.20261205.54f9821-macos-aarch64.tar.gz`, sha256 `c6bab5edc851b2859235b7d002e90646a72e4ada61544f7b63e15cc06ea0621e` as its `.sha256`; `okkama --version`, `blade --version`, `sparrow --version` print 0.7.4 |
+| SDK | the three `.crate` of the CANDIDATE run below (183536218): `514da5d2…3554`, `50951a79…4699`, `be7ae499…9211` |
+| Rust | rustc 1.97.1, cargo 1.97.1 |
+| Redis / Valkey | the same pinned images as below, linux/arm64 natively |
+| Run link | none: a local run (package CI cannot fetch another repository's artifacts without a token) |
+
+Results:
+
+| Check | Redis 7.4.2 | Valkey 8.1.12 |
+|---|---|---|
+| Clean Blade under `env -i` (empty `HOME`, `CARGO_HOME` with the source replacement only): `blade sync`, `blade build` | ok, no warnings | |
+| `blade run` (quickstart) | output as in the README, exit 0 | output as in the README, exit 0 |
+| `blade run --no-native` | `Native symbol "redis/native@0::connect/13" is not registered`, exit 1, as intended | |
+| `okkama ext declare` of the built extension | the 31 declarations of `src/native.ok`, same order and types (the output adds doc comments and wraps long lines) | |
+| Okkama suites, `OKKAMA_EXT_CHECK=0` (28 tests × RESP2, RESP3) | 56/56 | 56/56 |
+| Okkama suites, `OKKAMA_EXT_CHECK=1` | 56/56 | 56/56 |
+| Cancellation, timeouts, `Within`/`Before` (#1335): the six lifecycle tests, three more runs of the lifecycle suite (`OKKAMA_EXT_CHECK=1`, `0`, `1`) | 12/12 each | |
+
+The 28 tests include two added with this run, which also pass on the released 0.7.3: `Within`
+gives the value of a command that finishes before its limit (the connection stays), and `Before`
+ends a blocking command at its deadline (`TimedOut`, the next command reconnects).
+
+Boundary measurement (not a test): `Within` of 100 ms around BLPOP while another connection
+pushes a value 90–110 ms after the start, 42 rounds per server and protocol. On 0.7.4 the round
+gives the value 14–15 times, `TimedOut` with the value still in the list 10–14 times, and
+`TimedOut` with the value gone 13–17 times; on 0.7.3 the same within noise (13–15, 12–15, 12–16).
+No round gave the value with the list not empty or the connection replaced. The value that is
+gone is the known gap of a cancelled pop (README, Semantics): the extension returned it after the
+cancellation and the host discarded it, which #1335 does not change.
+
+`okkama lint src/redis.ok` on this host: the same eight `note[accessor]` notes as on 0.7.3.
+
 ## CANDIDATE run, SDK release/074 at 183536218, macOS arm64 (2026-12-05)
 
 Not a release acceptance: the SDK is a candidate, packaged locally, not from crates.io.
