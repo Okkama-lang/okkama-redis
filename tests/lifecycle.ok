@@ -10,7 +10,7 @@ import "time/duration" take Duration;
 import "time/clock" take SystemClock;
 import "async/atomic" take Atomic;
 import "async/scope" take FutureGroup;
-import "async/timeout" take Within, TimedOut;
+import "async/timeout" take Within, Before, TimedOut;
 
 // Counts 20 ms ticks until stopped: proof that the VM keeps running.
 object Ticker {
@@ -50,6 +50,16 @@ object Popper {
 
     async run(client is Client, key is string, wait is Duration) is Maybe<Popped> {
         await client.list_wait_pop_front([key], wait);
+    }
+}
+
+// Pushes one value to a list after a pause, as a task of its own.
+object Pusher {
+    Pusher();
+
+    async run(client is Client, key is string, after is Duration) is int {
+        await SystemClock().wait(after);
+        await client.list_push_back(key, ["late"]);
     }
 }
 
@@ -389,6 +399,56 @@ async test "Within ends a blocking command at its limit" {
         origin: client.list_wait_pop_front([server.key("within")], Duration(seconds: 5.rat())),
         limit: Duration(seconds: rat(1, 10)),
         clock: SystemClock()
+    );
+    let outcome = try {
+        await bounded.outcome();
+        "value";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    let took = server.now() - started;
+    test.ok(took >= 100);
+    test.ok(took < 1000);
+    test.is(await client.ping(), "PONG");
+    test.is(client.connects(), 2);
+}
+
+async test "Within gives the value of a command that finishes before its limit" {
+    let server = Server();
+    let client = await server.client();
+    let admin = await server.client();
+    let key = server.key("within-value");
+    let pusher = spawn Pusher().run(admin, key, Duration(seconds: rat(1, 10)));
+    let started = server.now();
+    let bounded is Within<Maybe<Popped>> = Within(
+        origin: client.list_wait_pop_front([key], Duration(seconds: 5.rat())),
+        limit: Duration(seconds: 2.rat()),
+        clock: SystemClock()
+    );
+    let popped = await bounded.outcome();
+    await pusher;
+    test.ok(server.now() - started < 1000);
+    let value = match popped {
+        case Maybe.some(p): p.value().string();
+        case Maybe.none: "the pop timed out on the server";
+    };
+    test.is(value, "late");
+    // Nothing was cancelled: the connection stays.
+    test.is(client.connects(), 1);
+    test.is(await admin.list_size(key), 0);
+}
+
+async test "Before ends a blocking command at its deadline; the next command reconnects" {
+    let server = Server();
+    let client = await server.client();
+    let clock = SystemClock();
+    let started = server.now();
+    let bounded is Before<Maybe<Popped>> = Before(
+        origin: client.list_wait_pop_front([server.key("before")], Duration(seconds: 5.rat())),
+        deadline: clock.monotonic_instant() + Duration(seconds: rat(1, 10)),
+        clock: clock
     );
     let outcome = try {
         await bounded.outcome();
