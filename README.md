@@ -6,8 +6,7 @@ its socket and uses the RESP parser of [redis-rs](https://github.com/redis-rs/re
 
 Status: 0.1.0, work in progress on branch `work/redis-package`. Not released, not tagged.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does,
-no license is granted. Do not add one without his decision.
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## Requirements and compatibility
 
@@ -458,3 +457,24 @@ token, no secrets:
   ran the quickstart and all suites against both servers and protocols in an emulated amd64
   container. This revision has not been run there; a native Linux x86_64 run of
   `blade build`/`blade run` waits for the CI job above.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The native library is built from `native/` and `core/` together with the Rust crates pinned in
+`native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
+distributes a built library has to follow them too. At the SDK revision this package currently
+builds against, the SDK crates (`okkama-ext`, `okkama-ext-abi`, `okkama-ext-macros`) are
+GPL-3.0-only; a distributed library that links them may have to meet GPL-3.0 terms until it is
+built against an SDK under MIT OR Apache-2.0.
