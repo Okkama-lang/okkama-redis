@@ -14,7 +14,7 @@ no license is granted. Do not add one without his decision.
 | Component | Version | Notes |
 |---|---|---|
 | Okkama / Blade | 0.7.3 (released archives); 0.7.2 for the previous SDK revision | `okkama run --ext`, `blade build/run` with `[native]` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 (with `okkama-ext-abi`, `okkama-ext-macros` 0.1.0), ABI 1 | **not published yet**, see Install; `native/Cargo.lock` records the candidate packaged from Okkama release/074 at 26001a65b (#1238 with #1256, #1257, #1289, #1290, #1301, #1324, #1325, #1326). Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257); no newer host |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 (with `okkama-ext-abi`, `okkama-ext-macros` 0.1.0), ABI 1 | **not published yet**, see Install; `native/Cargo.lock` records the candidate packaged from Okkama release/074 at 183536218 (#1238 with LICENSE in each crate, #1256, #1257, #1289, #1290, #1301, #1324, #1325, #1326); see [docs/verification.md](docs/verification.md). Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257); no newer host |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
 | redis-rs | 1.8.3 (pinned), no features | only its RESP parser, value type and command packing |
 | rustls | 0.23 with the `ring` provider, `rustls-native-certs` 0.8 | TLS; the operating system's roots unless a CA is given |
@@ -381,7 +381,8 @@ if moved.kind(0) != "nil" {
 | `core/` | Rust transport (socket, TLS, handshake), session, error and reply logic, with its own unit and live tests; no SDK |
 | `tests/*.ok` | Okkama suites (commands, batches, lifecycle) |
 | `examples/quickstart.ok` | the README quickstart |
-| `scripts/` | test servers, certificates, toolchain install, test runner, README check |
+| `scripts/` | test servers, certificates, toolchain install, test runner, README check, SDK candidate source |
+| `docs/verification.md` | verification runs: inputs (SDK, host, images) and results |
 
 ## Tests
 
@@ -443,14 +444,13 @@ token, no secrets:
 
 ## Platforms
 
-- **macOS arm64**: this revision verified locally with the released Okkama 0.7.3 and the SDK
-  packaged from Okkama 26001a65b8249bee5e1c9d9c9fdc0e45c3b507b6 as crates.io packages (the
-  `.crate` sha256 are the checksums in `native/Cargo.lock`, identical to `tools/sdk/check.py` of
-  that commit; directory source, empty `CARGO_HOME`, `env -i`): a clean Blade project with
-  `pkg/redis` (`blade sync`, `blade build`, `blade run` of the quickstart), all Okkama suites on
-  Redis 7.4.2 and Valkey 8.1.12 (arm64 images) over RESP2 and RESP3 with `OKKAMA_EXT_CHECK=0` and
-  `=1`, and the core live tests. Earlier: SDK 09bfbfb6c with 0.7.3; d79ec7cc4 (by path) with
-  the released 0.7.2.
+- **macOS arm64**: this revision verified locally (CANDIDATE run, see
+  [docs/verification.md](docs/verification.md)) with the released Okkama 0.7.3 and the SDK
+  packaged from Okkama release/074 at 183536218 as crates.io packages (directory source, empty
+  `CARGO_HOME`, `env -i`): a clean Blade project with `pkg/redis` (`blade sync`, `blade build`,
+  `blade run` of the quickstart), all Okkama suites on Redis 7.4.2 and Valkey 8.1.12 (arm64
+  images) over RESP2 and RESP3 with `OKKAMA_EXT_CHECK=0` and `=1`, and the core live tests.
+  Earlier: d79ec7cc4 (by path) with the released 0.7.2.
 - **Linux x86_64**: the core live tests run in CI on Ubuntu 24.04. The extension and Okkama suites
   were verified locally under emulation for the previous revision only (before cancellation):
   the extension cross-compiled for `x86_64-unknown-linux-gnu`, the released Linux 0.7.2 `okkama`

@@ -271,7 +271,7 @@ dependencies = [
 name = "okkama-ext"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e49cb9811a5aaa7b0c90f9327e1a89a329f5f5eee8a140f9456833c62abdd5e"
+checksum = "be7ae499fa33d0f86a050ad5617bd84e6b1868ef93a1817e1c9d1b85d4a39211"
 dependencies = [
  "num-bigint",
  "okkama-ext-abi",
@@ -282,13 +282,13 @@ dependencies = [
 name = "okkama-ext-abi"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5fb8bc8f2e295e4bb9d3f6795da7155efbf4d2ed528c8ee33ecd0e2b0fd3695"
+checksum = "514da5d29c86586aa61706bfe736e4fcc135dc39fb5e3d5f6d82501f8a8e3554"
 
 [[package]]
 name = "okkama-ext-macros"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e65445c9c1783f88dd60447ab2a0a6ded6cd943ba7e922a129d6b41ec8262970"
+checksum = "50951a7998385bfa24c90fdb6b473339191c8af81a6381095d5aa902a7404699"
 dependencies = [
  "proc-macro2",
  "quote",
