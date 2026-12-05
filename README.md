@@ -433,8 +433,9 @@ token, no secrets:
 
 - **core** (Ubuntu x86_64): `cargo fmt --check` (core, native), clippy `-D warnings`,
   `--locked` build, unit tests, live tests against Redis and Valkey containers over RESP2/RESP3.
-- **okkama**: installs released Okkama 0.7.2 (checksum verified), `okkama fmt --check`,
-  `okkama lint` (any output fails), `okkama check`, README/quickstart identity, and a clean Blade project that installs a copy of
+- **okkama**: installs released Okkama 0.7.3 (sha256 checked against the release and the pin in
+  the workflow), `okkama fmt --check`, `okkama lint` (warnings and errors fail by its exit code;
+  notes are shown in the log and do not), `okkama check`, README/quickstart identity, and a clean Blade project that installs a copy of
   this repository as `pkg/redis`, runs `blade sync` and type-checks the quickstart and all suites.
 - **extension**: builds the native extension, runs `blade build`/`blade run` and the Okkama suites
   against both servers. **Blocked** by Okkama #1238: it needs `okkama-ext`, which is not
