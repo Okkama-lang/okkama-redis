@@ -16,7 +16,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  OKKAMA_VERSION: "0.7.2"
+  OKKAMA_VERSION: "0.7.5"
+  # sha256 of okkama-0.7.5-linux-x86_64.tar.gz as published on 2026-12-11
+  OKKAMA_SHA256: "d44abb29a4e203aed7ab078f70efc986df70e40f11c4f8bbcc3da88b273b5791"
   RUST_VERSION: "1.97.1"
 
 jobs:
@@ -58,18 +60,23 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release and the pin)
         run: |
-          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama" "$OKKAMA_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Format
         run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok
-      - name: Lint (any output fails)
+      - name: Lint (warnings and errors fail by exit code; notes are shown)
         run: |
+          # okkama lint exits 1 on a warning or an error and 0 when it reports
+          # notes only (Okkama-lang/okkama#1195): the exit code decides, and
+          # everything it reports stays in the log. Every file is linted
+          # before the step fails.
+          status=0
           for file in src/redis.ok src/native.ok; do
-            out="$(okkama lint "$file" 2>&1)"
-            if [ -n "$out" ]; then echo "$out"; exit 1; fi
+            okkama lint "$file" || status=1
           done
+          exit "$status"
       - name: Package module
         run: okkama check src/redis.ok
       - name: README quickstart is examples/quickstart.ok
@@ -78,12 +85,10 @@ jobs:
         run: OKKAMA_REDIS_CHECK_ONLY=1 scripts/okkama-tests.sh
 
   extension:
-    # The native extension depends on the Okkama Rust SDK (okkama-ext 0.1.0,
-    # Okkama #1238), which is not published yet. This job builds it and runs
-    # the Okkama suites and the README quickstart through `blade run` as soon
-    # as okkama-ext resolves from crates.io; until then it fails on purpose
-    # with the reason. It is never green without having run the suites.
-    name: Native extension + Blade build/run + Okkama suites (blocked until okkama-ext is published)
+    # The native extension depends on the Okkama Rust SDK (okkama-ext 0.1.0
+    # from crates.io, checksums in native/Cargo.lock). This job builds it and
+    # runs the Okkama suites and the README quickstart through `blade run`.
+    name: Native extension + Blade build/run + Okkama suites
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -98,9 +103,9 @@ jobs:
             echo "::error title=Blocked: Okkama Rust SDK not published::okkama-ext 0.1.0 (Okkama #1238) is not on crates.io, and this repository does not vendor it. The native extension, blade build/run and the Okkama suites cannot run in CI. Locally they run with OKKAMA_EXT_SDK pointing at an SDK checkout (README, Tests)."
             exit 1
           fi
-      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release and the pin)
         run: |
-          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama" "$OKKAMA_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Native extension (--locked)
         run: cargo build --manifest-path native/Cargo.toml --locked --release
