@@ -16,9 +16,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  OKKAMA_VERSION: "0.7.3"
-  # sha256 of okkama-0.7.3-linux-x86_64.tar.gz as published on 2026-12-04
-  OKKAMA_SHA256: "e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612"
+  OKKAMA_VERSION: "0.7.5"
+  # sha256 of okkama-0.7.5-linux-x86_64.tar.gz as published on 2026-12-11
+  OKKAMA_SHA256: "d44abb29a4e203aed7ab078f70efc986df70e40f11c4f8bbcc3da88b273b5791"
   RUST_VERSION: "1.97.1"
 
 jobs:
@@ -85,12 +85,10 @@ jobs:
         run: OKKAMA_REDIS_CHECK_ONLY=1 scripts/okkama-tests.sh
 
   extension:
-    # The native extension depends on the Okkama Rust SDK (okkama-ext 0.1.0,
-    # Okkama #1238), which is not published yet. This job builds it and runs
-    # the Okkama suites and the README quickstart through `blade run` as soon
-    # as okkama-ext resolves from crates.io; until then it fails on purpose
-    # with the reason. It is never green without having run the suites.
-    name: Native extension + Blade build/run + Okkama suites (blocked until okkama-ext is published)
+    # The native extension depends on the Okkama Rust SDK (okkama-ext 0.1.0
+    # from crates.io, checksums in native/Cargo.lock). This job builds it and
+    # runs the Okkama suites and the README quickstart through `blade run`.
+    name: Native extension + Blade build/run + Okkama suites
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
