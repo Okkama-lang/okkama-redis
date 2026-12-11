@@ -1,0 +1,1297 @@
+module redis;
+
+// Redis and Valkey client over a native extension (redis-rs, ABI 1).
+//
+//     let client = await Options(host: "localhost", password: "secret").connect();
+//     await client.set("greeting", "hello");
+//     let text = (await client.get("greeting") else Value([])).string();
+//
+// A Client is one connection used by one command at a time; concurrent tasks
+// share it in turn. Every command runs on the blocking pool with a deadline
+// (Options.command_timeout), so a slow server never blocks other tasks.
+//
+// After a timeout or a broken connection the command's outcome is unknown
+// (RedisError.timeout, RedisError.disconnected): it may or may not have run.
+// The package never sends it again. The connection is dropped, and the next
+// command connects anew before it is sent. A WATCH session never reconnects.
+//
+// Cancelling a command (future.cancel(), Within, Before) releases the caller
+// within about 10 ms, whatever the deadline. Its outcome is unknown, as after a
+// timeout; a connection stopped mid-command is dropped, which also ends a
+// BLPOP on the server. Known gap until the SDK can give a discarded value back
+// (Okkama #1290): a cancelled pop (list_pop_front, list_pop_back, take,
+// list_wait_pop_front) may lose the value it removed. Where every value
+// matters, move values with LMOVE/BLMOVE (via command) to a processing list.
+
+import "native" as rn;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded, InvalidUtf8;
+import "strings/parse" take Number, InvalidInteger, InvalidFloat;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+
+// Everything this package throws. By what it says about the command:
+// not sent: invalid_config, invalid_argument, connect_failed, tls_failed,
+// auth_failed, closed, watch_lost; answered by the server: server (an error
+// reply), unexpected_reply; outcome unknown (it may have run): timeout,
+// disconnected. not_utf8 and not_a_number come from reading a Value.
+enum RedisError is Error = (
+    // Options refused before connecting.
+    invalid_config(message is string),
+    // A command or argument refused before sending.
+    invalid_argument(message is string),
+    // No connection (refused, unreachable, connect timeout); nothing was sent.
+    connect_failed(message is string),
+    // TLS handshake or certificate verification failed; nothing was sent.
+    tls_failed(message is string),
+    // The server refused the credentials; nothing was sent.
+    auth_failed(message is string),
+    // No reply within the deadline; the command may have run. The connection
+    // was dropped; the next command reconnects.
+    timeout,
+    // The connection broke during the command; it may have run. The next
+    // command reconnects.
+    disconnected(message is string),
+    // An error reply: code is the Redis error code (ERR, WRONGTYPE, NOPERM,
+    // EXECABORT...), message the rest of the server's text.
+    server(code is string, message is string),
+    // The reply did not have the shape the operation expects.
+    unexpected_reply(message is string),
+    // The client or watch was closed.
+    closed,
+    // The WATCH connection was lost; the watch no longer holds.
+    watch_lost,
+    // A Value read as text is not UTF-8 at offset.
+    not_utf8(offset is int),
+    // A Value read as a number is not one.
+    not_a_number(text is string),
+    // Any other failure of the native layer.
+    failed(code is string, message is string)
+);
+
+// Translates the native layer's failures into RedisError.
+hidden object RedisFailure {
+    has failure is NativeFailure;
+
+    RedisFailure(:failure);
+
+    error() is RedisError {
+        let code = failure.code();
+        let message = failure.message();
+        if code == "server" {
+            ServerText(text: message).error();
+        }
+        else if code == "invalid_config" {
+            RedisError.invalid_config(message);
+        }
+        else if code == "invalid_argument" {
+            RedisError.invalid_argument(message);
+        }
+        else if code == "connect_failed" {
+            RedisError.connect_failed(message);
+        }
+        else if code == "tls_failed" {
+            RedisError.tls_failed(message);
+        }
+        else if code == "auth_failed" {
+            RedisError.auth_failed(message);
+        }
+        else if code == "timeout" {
+            RedisError.timeout;
+        }
+        else if code == "disconnected" {
+            RedisError.disconnected(message);
+        }
+        else if code == "unexpected_reply" {
+            RedisError.unexpected_reply(message);
+        }
+        else if code == "closed" || code == "already_closed" {
+            RedisError.closed;
+        }
+        else if code == "watch_lost" {
+            RedisError.watch_lost;
+        }
+        else {
+            RedisError.failed(code, message);
+        }
+    }
+}
+
+// "CODE message" of an error reply as RedisError.server(code, message).
+hidden object ServerText {
+    has text is string;
+
+    ServerText(:text);
+
+    error() is RedisError {
+        match text.find(" ") {
+            case Maybe.some(space): RedisError.server(
+                text.slice(0, space),
+                text.slice(space + 1, text.length())
+            );
+            case Maybe.none: RedisError.server(text, "");
+        }
+    }
+}
+
+// A string value as Redis stores it: bytes, read as text or as a number.
+object Value {
+    has data is @byte;
+
+    // The value's bytes.
+    Value(:data);
+
+    // The bytes, unchanged.
+    bytes() is @byte {
+        data;
+    }
+
+    // The bytes as UTF-8 text; RedisError.not_utf8 when they are not.
+    string() is string {
+        try {
+            Utf8Decoded(data).string();
+        }
+        catch InvalidUtf8.at(offset) {
+            throw RedisError.not_utf8(offset);
+        }
+    }
+
+    // The text as a decimal integer; RedisError.not_a_number otherwise.
+    int() is int {
+        let text = self.string();
+        try {
+            Number(text).int();
+        }
+        catch e is InvalidInteger {
+            throw RedisError.not_a_number(text);
+        }
+    }
+
+    // The text as a float; RedisError.not_a_number otherwise (also for inf).
+    float() is float {
+        let text = self.string();
+        try {
+            Number(text).float();
+        }
+        catch e is InvalidFloat {
+            throw RedisError.not_a_number(text);
+        }
+    }
+}
+
+// When SET writes: always, only if the key is absent (NX), only if present (XX).
+enum Condition = (
+    // Write in any case.
+    always,
+    // Write only when the key does not exist (NX).
+    if_absent,
+    // Write only when the key exists (XX).
+    if_present
+);
+
+// A key's time to live: no such key, no expiry, or milliseconds left.
+enum Expiry = (
+    // The key does not exist.
+    missing,
+    // The key exists without a time to live.
+    never,
+    // The key expires after milliseconds.
+    after(milliseconds is int)
+);
+
+// A sorted-set member with its score.
+object Scored {
+    has member is Value;
+    has score is float;
+
+    // member with score.
+    Scored(:member, :score);
+
+    // The member.
+    member() is Value {
+        member;
+    }
+
+    // The score.
+    score() is float {
+        score;
+    }
+}
+
+// What a blocking pop returned: the list's key and the value.
+object Popped {
+    has key is string;
+    has value is Value;
+
+    // value from the list at key.
+    Popped(:key, :value);
+
+    // The key of the list the value came from.
+    key() is string {
+        key;
+    }
+
+    // The value.
+    value() is Value {
+        value;
+    }
+}
+
+// One page of SCAN: where to continue and the keys found. Redis may return a
+// key more than once over a whole scan.
+object ScanPage {
+    has cursor is string;
+    has keys is @string;
+
+    // A page continuing at cursor with keys.
+    ScanPage(:cursor, :keys);
+
+    // The cursor for the next call; "0" when the scan is complete.
+    cursor() is string {
+        cursor;
+    }
+
+    // The keys of this page.
+    keys() is @string {
+        keys;
+    }
+
+    // Whether the scan is complete.
+    finished() is bool {
+        cursor == "0";
+    }
+}
+
+// One command for pipeline, transaction or command(): its name, then its
+// arguments, each sent as bytes. Commands that change connection state
+// (MULTI, EXEC, WATCH, SELECT, AUTH, HELLO, SUBSCRIBE, MONITOR...) are refused
+// with RedisError.invalid_argument: the package manages those itself.
+object Command {
+    has items is @@byte;
+
+    // A command from text: Command("SET", ["key", "value"]).
+    Command(name is string, args is @string) {
+        items = [Utf8Encoded(name).bytes()] + args.map() -> arg {
+            Utf8Encoded(arg).bytes();
+        };
+    }
+
+    // A command from bytes, name first, for binary keys or values.
+    Command(parts is @@byte) {
+        confirm parts.size() > 0 else throw RedisError.invalid_argument("a command needs a name");
+        items = parts;
+    }
+
+    // Name and arguments as bytes.
+    parts() is @@byte {
+        items;
+    }
+}
+
+// The replies of a pipeline, a transaction or command(), in command order.
+// An error reply is kept as a reply: reading it throws RedisError.server, and
+// error() returns it.
+object Replies {
+    has state is rn.Batch;
+
+    // Adopts native replies; use Client.pipeline(), transaction() or command().
+    Replies(:state);
+
+    destroy {
+        rn.batch_release(state);
+    }
+
+    // Number of replies.
+    size() is int {
+        rn.batch_size(state);
+    }
+
+    // Reply index's kind: nil, int, bytes, status, double, bool, array, map, bignumber or error.
+    kind(index is int) is string {
+        try {
+            rn.batch_kind(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    // The error reply at index as RedisError.server; none for any other reply.
+    error(index is int) is Maybe<RedisError> {
+        let text = try {
+            rn.batch_error(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        match text {
+            case Maybe.some(t): Maybe.some(ServerText(text: t).error());
+            case Maybe.none: Maybe<RedisError>.none;
+        }
+    }
+
+    // A status reply such as OK.
+    status(index is int) is string {
+        try {
+            rn.batch_status(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    // An integer reply.
+    int(index is int) is int {
+        try {
+            rn.batch_int(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    // An integer or nil.
+    maybe_int(index is int) is Maybe<int> {
+        try {
+            rn.batch_maybe_int(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    // A string or nil; status and number replies read as their text.
+    value(index is int) is Maybe<Value> {
+        let bytes = try {
+            rn.batch_bytes(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        match bytes {
+            case Maybe.some(b): Maybe.some(Value(data: b));
+            case Maybe.none: Maybe<Value>.none;
+        }
+    }
+
+    // A float or nil.
+    float(index is int) is Maybe<float> {
+        try {
+            rn.batch_float(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    // An array of strings.
+    values(index is int) is @Value {
+        let items = try {
+            rn.batch_list(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        items.map() -> b {
+            Value(data: b);
+        };
+    }
+
+    // An array whose elements may be nil.
+    maybe_values(index is int) is @Maybe<Value> {
+        let items = try {
+            rn.batch_maybe_list(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        items.map() -> m {
+            match m {
+                case Maybe.some(b): Maybe.some(Value(data: b));
+                case Maybe.none: Maybe<Value>.none;
+            }
+        };
+    }
+
+    // Pairs flattened as key, value, key, value (HGETALL, WITHSCORES).
+    pairs(index is int) is @Value {
+        let items = try {
+            rn.batch_pairs(state, index);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        items.map() -> b {
+            Value(data: b);
+        };
+    }
+
+    // Whether a WATCH conflict aborted the transaction (then there are no replies).
+    aborted() is bool {
+        rn.batch_aborted(state);
+    }
+}
+
+// The typed native calls of one connection handle. Holds no ownership.
+hidden object Wire {
+    has state is rn.Connection;
+    has timeout is int;
+
+    Wire(:state, :timeout);
+
+    optional(m is Maybe<@byte>) is Maybe<Value> {
+        match m {
+            case Maybe.some(b): Maybe.some(Value(data: b));
+            case Maybe.none: Maybe<Value>.none;
+        }
+    }
+
+    async status(command is @@byte) is string {
+        try {
+            await rn.call_status(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    async int(command is @@byte) is int {
+        try {
+            await rn.call_int(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    async maybe_int(command is @@byte) is Maybe<int> {
+        try {
+            await rn.call_maybe_int(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    async value(command is @@byte) is Maybe<Value> {
+        let bytes = try {
+            await rn.call_bytes(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        self.optional(bytes);
+    }
+
+    async float(command is @@byte) is Maybe<float> {
+        try {
+            await rn.call_float(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    async values(command is @@byte) is @Value {
+        let items = try {
+            await rn.call_list(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        items.map() -> b {
+            Value(data: b);
+        };
+    }
+
+    async maybe_values(command is @@byte) is @Maybe<Value> {
+        let items = try {
+            await rn.call_maybe_list(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        items.map() -> m {
+            self.optional(m);
+        };
+    }
+
+    async pairs(command is @@byte) is @Value {
+        let items = try {
+            await rn.call_pairs(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        items.map() -> b {
+            Value(data: b);
+        };
+    }
+
+    async scan(command is @@byte) is ScanPage {
+        let items = try {
+            await rn.call_scan(state, command, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        let cursor = Value(data: items[0]).string();
+        ScanPage(cursor: cursor, keys: items.drop(1).map() -> b {
+            Value(data: b).string();
+        });
+    }
+
+    async batch(commands is @Command, atomic is bool) is Replies {
+        let parts = commands.map() -> c {
+            c.parts();
+        };
+        let batch = try {
+            await rn.pipeline(state, parts, atomic, timeout);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        Replies(state: batch);
+    }
+}
+
+// Where and how to connect. Every argument is named and optional:
+//
+//     Options(host: "cache.internal", port: 6380, tls: true, ca: pem,
+//             username: "app", password: "secret", database: 2)
+//
+// tls verifies the server certificate and host name against ca (PEM; empty
+// means the system's roots); there is no way to turn verification off.
+// client_certificate and client_key (PEM) enable mutual TLS. password without
+// username authenticates the default user. resp3 speaks RESP3 (HELLO 3).
+// connect_timeout bounds connecting (TCP, TLS, AUTH, SELECT);
+// command_timeout bounds each command or batch from sending to the last
+// reply; after idle_check without traffic a PING checks the connection before
+// the next command (zero disables it).
+object Options {
+    has host is string;
+    has port, database is int;
+    has tls, resp3 is bool;
+    has ca, client_certificate, client_key is @byte;
+    has username, password is string;
+    has connect_timeout, command_timeout, idle_check is Duration;
+
+    // The settings as given; see above for the defaults.
+    Options(
+        host is string = "localhost",
+        port is int = 6379,
+        tls is bool = false,
+        ca is @byte = [],
+        client_certificate is @byte = [],
+        client_key is @byte = [],
+        username is string = "",
+        password is string = "",
+        database is int = 0,
+        resp3 is bool = false,
+        connect_timeout is Duration = Duration(seconds: 5.rat()),
+        command_timeout is Duration = Duration(seconds: 5.rat()),
+        idle_check is Duration = Duration(seconds: 30.rat())
+    ) {
+        self.host = host;
+        self.port = port;
+        self.tls = tls;
+        self.ca = ca;
+        self.client_certificate = client_certificate;
+        self.client_key = client_key;
+        self.username = username;
+        self.password = password;
+        self.database = database;
+        self.resp3 = resp3;
+        self.connect_timeout = connect_timeout;
+        self.command_timeout = command_timeout;
+        self.idle_check = idle_check;
+    }
+
+    hidden pem(bytes is @byte) is Maybe<@byte> {
+        if bytes.size() > 0 {
+            Maybe.some(bytes);
+        }
+        else {
+            Maybe<@byte>.none;
+        }
+    }
+
+    hidden millis(duration is Duration) is int {
+        int(duration.nanoseconds() / 1000000);
+    }
+
+    // Connects, authenticates and selects the database. Throws
+    // invalid_config, connect_failed, tls_failed or auth_failed.
+    async connect() is Client {
+        let user = if username != "" {
+            Maybe.some(username);
+        }
+        else {
+            Maybe<string>.none;
+        };
+        let secret = if password != "" {
+            Maybe.some(Utf8Encoded(password).bytes());
+        }
+        else {
+            Maybe<@byte>.none;
+        };
+        let state = try {
+            await rn.connect(
+                host,
+                port,
+                tls,
+                self.pem(ca),
+                self.pem(client_certificate),
+                self.pem(client_key),
+                user,
+                secret,
+                database,
+                resp3,
+                self.millis(connect_timeout),
+                self.millis(command_timeout),
+                self.millis(idle_check)
+            );
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        Client(state: state, command_ms: self.millis(command_timeout));
+    }
+}
+
+// A connection to Redis or Valkey. Closed when the client goes out of scope
+// (or by close()); see the module comment for timeouts and reconnects.
+object Client {
+    has state is rn.Connection;
+    has command_ms is int;
+    has open is Atomic<bool>;
+
+    // Adopts a native connection opened with command_ms; use Options.connect().
+    Client(state is rn.Connection, command_ms is int) {
+        self.state = state;
+        self.command_ms = command_ms;
+        open = Atomic(true);
+    }
+
+    destroy {
+        if open.compare_and_replace(expected: true, revised: false) {
+            rn.close(state);
+        }
+    }
+
+    hidden wire() is Wire {
+        Wire(state: state, timeout: 0);
+    }
+
+    hidden encoded(text is string) is @byte {
+        Utf8Encoded(text).bytes();
+    }
+
+    hidden encoded(texts is @string) is @@byte {
+        texts.map() -> t {
+            Utf8Encoded(t).bytes();
+        };
+    }
+
+    hidden millis(duration is Duration) is int {
+        int(duration.nanoseconds() / 1000000);
+    }
+
+    // Whether a connection is held now; false after a timeout or a broken
+    // connection until the next command reconnects.
+    connected() is bool {
+        try {
+            rn.connected(state);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    // How many times this client has connected: 1, plus one per reconnect.
+    connects() is int {
+        try {
+            rn.connects(state);
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        }
+    }
+
+    // PING: "PONG".
+    async ping() is string {
+        await self.wire().status([self.encoded("PING")]);
+    }
+
+    // DBSIZE: number of keys in the selected database.
+    async database_size() is int {
+        await self.wire().int([self.encoded("DBSIZE")]);
+    }
+
+    // --- keys and expiry ---
+
+    // EXISTS: how many of keys exist (a key named twice counts twice).
+    async exists(keys is @string) is int {
+        await self.wire().int([self.encoded("EXISTS")] + self.encoded(keys));
+    }
+
+    // DEL: how many of keys were removed.
+    async delete(keys is @string) is int {
+        await self.wire().int([self.encoded("DEL")] + self.encoded(keys));
+    }
+
+    // PEXPIRE: whether key exists and now expires after ttl (millisecond precision).
+    async expire(key is string, ttl is Duration) is bool {
+        await self.wire().int(
+            [self.encoded("PEXPIRE"), self.encoded(key), self.encoded(self.millis(ttl).string())]
+        ) == 1;
+    }
+
+    // PERSIST: whether a timeout was removed.
+    async persist(key is string) is bool {
+        await self.wire().int([self.encoded("PERSIST"), self.encoded(key)]) == 1;
+    }
+
+    // PTTL: missing, never, or after(milliseconds).
+    async expiry(key is string) is Expiry {
+        let ms = await self.wire().int([self.encoded("PTTL"), self.encoded(key)]);
+        if ms == -2 {
+            Expiry.missing;
+        }
+        else if ms == -1 {
+            Expiry.never;
+        }
+        else {
+            Expiry.after(ms);
+        }
+    }
+
+    // RENAME; RedisError.server(ERR, ...) when key does not exist.
+    async rename(key is string, target is string) is void {
+        await self.wire().status([self.encoded("RENAME"), self.encoded(key), self.encoded(target)]);
+    }
+
+    // --- strings and counters ---
+
+    // GET: the value, none for a missing key.
+    async get(key is string) is Maybe<Value> {
+        await self.wire().value([self.encoded("GET"), self.encoded(key)]);
+    }
+
+    // SET with an optional condition (NX/XX) and ttl (PX; zero keeps no
+    // expiry). Whether it was written: false only when the condition failed.
+    async set(
+        key is string,
+        value is @byte,
+        when is Condition = Condition.always,
+        ttl is Duration = Duration(seconds: 0.rat())
+    ) is bool {
+        let base = [self.encoded("SET"), self.encoded(key), value];
+        let timed = if self.millis(ttl) > 0 {
+            base + [self.encoded("PX"), self.encoded(self.millis(ttl).string())];
+        }
+        else {
+            base;
+        };
+        let command = match when {
+            case Condition.always: timed;
+            case Condition.if_absent: timed + [self.encoded("NX")];
+            case Condition.if_present: timed + [self.encoded("XX")];
+        };
+        match await self.wire().value(command) {
+            case Maybe.some(_): true;
+            case Maybe.none: false;
+        }
+    }
+
+    // SET of text, as above.
+    async set(
+        key is string,
+        value is string,
+        when is Condition = Condition.always,
+        ttl is Duration = Duration(seconds: 0.rat())
+    ) is bool {
+        await self.set(key, self.encoded(value), when, ttl);
+    }
+
+    // GETDEL: the value, removing the key; none for a missing key. If the call
+    // is cancelled after the server ran it, the value is lost (see the module comment).
+    async take(key is string) is Maybe<Value> {
+        await self.wire().value([self.encoded("GETDEL"), self.encoded(key)]);
+    }
+
+    // MGET: one entry per key, none where a key is missing or not a string.
+    async get_many(keys is @string) is @Maybe<Value> {
+        await self.wire().maybe_values([self.encoded("MGET")] + self.encoded(keys));
+    }
+
+    // MSET: writes every entry atomically.
+    async set_many(entries is %string:@byte) is void {
+        let args = entries.keys().reduce([self.encoded("MSET")]) -> acc, k {
+            acc + [self.encoded(k), entries[k]];
+        };
+        await self.wire().status(args);
+    }
+
+    // MSET of text values.
+    async set_many(entries is %string:string) is void {
+        let args = entries.keys().reduce([self.encoded("MSET")]) -> acc, k {
+            acc + [self.encoded(k), self.encoded(entries[k])];
+        };
+        await self.wire().status(args);
+    }
+
+    // INCRBY: the new value; a missing key counts as 0.
+    async increment(key is string, by is int = 1) is int {
+        await self.wire().int(
+            [self.encoded("INCRBY"), self.encoded(key), self.encoded(by.string())]
+        );
+    }
+
+    // DECRBY: the new value.
+    async decrement(key is string, by is int = 1) is int {
+        await self.wire().int(
+            [self.encoded("DECRBY"), self.encoded(key), self.encoded(by.string())]
+        );
+    }
+
+    // INCRBYFLOAT: the new value.
+    async increment_float(key is string, by is float) is float {
+        let result = await self.wire().float(
+            [self.encoded("INCRBYFLOAT"), self.encoded(key), self.encoded(by.string())]
+        );
+        result else throw RedisError.unexpected_reply("INCRBYFLOAT returned nil");
+    }
+
+    // APPEND: the new length in bytes.
+    async append(key is string, value is @byte) is int {
+        await self.wire().int([self.encoded("APPEND"), self.encoded(key), value]);
+    }
+
+    // STRLEN: the length in bytes, 0 for a missing key.
+    async length(key is string) is int {
+        await self.wire().int([self.encoded("STRLEN"), self.encoded(key)]);
+    }
+
+    // --- hashes ---
+
+    // HSET: how many fields were added (updated ones do not count).
+    async hash_set(key is string, fields is %string:@byte) is int {
+        let args = fields.keys().reduce([self.encoded("HSET"), self.encoded(key)]) -> acc, f {
+            acc + [self.encoded(f), fields[f]];
+        };
+        await self.wire().int(args);
+    }
+
+    // HSET of text values.
+    async hash_set(key is string, fields is %string:string) is int {
+        let args = fields.keys().reduce([self.encoded("HSET"), self.encoded(key)]) -> acc, f {
+            acc + [self.encoded(f), self.encoded(fields[f])];
+        };
+        await self.wire().int(args);
+    }
+
+    // HGET: the field's value, none when the key or field is missing.
+    async hash_get(key is string, field is string) is Maybe<Value> {
+        await self.wire().value([self.encoded("HGET"), self.encoded(key), self.encoded(field)]);
+    }
+
+    // HMGET: one entry per field.
+    async hash_get_many(key is string, fields is @string) is @Maybe<Value> {
+        await self.wire().maybe_values(
+            [self.encoded("HMGET"), self.encoded(key)] + self.encoded(fields)
+        );
+    }
+
+    // HGETALL: every field and value; RedisError.not_utf8 for a field name that is not UTF-8.
+    async hash_entries(key is string) is %string:Value {
+        let pairs = await self.wire().pairs([self.encoded("HGETALL"), self.encoded(key)]);
+        let empty is %string:Value = [:];
+        (0..int(pairs.size() / 2)).reduce(empty) -> acc, i {
+            acc + [pairs[2 * i].string(): pairs[2 * i + 1]];
+        };
+    }
+
+    // HDEL: how many fields were removed.
+    async hash_delete(key is string, fields is @string) is int {
+        await self.wire().int([self.encoded("HDEL"), self.encoded(key)] + self.encoded(fields));
+    }
+
+    // HEXISTS.
+    async hash_exists(key is string, field is string) is bool {
+        await self.wire().int([self.encoded("HEXISTS"), self.encoded(key), self.encoded(field)]) ==
+            1;
+    }
+
+    // HINCRBY: the field's new value.
+    async hash_increment(key is string, field is string, by is int = 1) is int {
+        await self.wire().int(
+            [
+                self.encoded("HINCRBY"),
+                self.encoded(key),
+                self.encoded(field),
+                self.encoded(by.string())
+            ]
+        );
+    }
+
+    // HLEN: number of fields.
+    async hash_size(key is string) is int {
+        await self.wire().int([self.encoded("HLEN"), self.encoded(key)]);
+    }
+
+    // --- lists ---
+
+    // LPUSH: the list's new length. The last value ends up first.
+    async list_push_front(key is string, values is @@byte) is int {
+        await self.wire().int([self.encoded("LPUSH"), self.encoded(key)] + values);
+    }
+
+    // LPUSH of text values.
+    async list_push_front(key is string, values is @string) is int {
+        await self.wire().int([self.encoded("LPUSH"), self.encoded(key)] + self.encoded(values));
+    }
+
+    // RPUSH: the list's new length.
+    async list_push_back(key is string, values is @@byte) is int {
+        await self.wire().int([self.encoded("RPUSH"), self.encoded(key)] + values);
+    }
+
+    // RPUSH of text values.
+    async list_push_back(key is string, values is @string) is int {
+        await self.wire().int([self.encoded("RPUSH"), self.encoded(key)] + self.encoded(values));
+    }
+
+    // LPOP: the first value, none for an empty list. If the call is cancelled
+    // after the server ran it, the value is lost (see the module comment).
+    async list_pop_front(key is string) is Maybe<Value> {
+        await self.wire().value([self.encoded("LPOP"), self.encoded(key)]);
+    }
+
+    // RPOP: the last value, none for an empty list. If the call is cancelled
+    // after the server ran it, the value is lost (see the module comment).
+    async list_pop_back(key is string) is Maybe<Value> {
+        await self.wire().value([self.encoded("RPOP"), self.encoded(key)]);
+    }
+
+    // LRANGE start..=stop; negative indexes count from the end.
+    async list_range(key is string, start is int = 0, stop is int = -1) is @Value {
+        await self.wire().values(
+            [
+                self.encoded("LRANGE"),
+                self.encoded(key),
+                self.encoded(start.string()),
+                self.encoded(stop.string())
+            ]
+        );
+    }
+
+    // LLEN.
+    async list_size(key is string) is int {
+        await self.wire().int([self.encoded("LLEN"), self.encoded(key)]);
+    }
+
+    // BLPOP: waits up to wait (millisecond precision, at least 1 ms) for a
+    // value at the front of the first non-empty list; none when the wait ends.
+    // The command deadline is wait plus command_timeout. Cancelling releases the
+    // caller at once and ends the BLPOP on the server, but a value the server
+    // popped just before is lost (see the module comment).
+    async list_wait_pop_front(keys is @string, wait is Duration) is Maybe<Popped> {
+        let ms = self.millis(wait);
+        confirm ms > 0 else throw RedisError.invalid_argument("wait must be at least 1 ms");
+        let reply = await Wire(state: state, timeout: ms + command_ms).values(
+            [self.encoded("BLPOP")] + self.encoded(keys) + [
+                self.encoded(DecimalSeconds(millis: ms).text())
+            ]
+        );
+        if reply.size() == 2 {
+            Maybe.some(Popped(key: reply[0].string(), value: reply[1]));
+        }
+        else {
+            Maybe<Popped>.none;
+        }
+    }
+
+    // --- sets ---
+
+    // SADD: how many members were added.
+    async set_add(key is string, members is @string) is int {
+        await self.wire().int([self.encoded("SADD"), self.encoded(key)] + self.encoded(members));
+    }
+
+    // SADD of binary members.
+    async set_add(key is string, members is @@byte) is int {
+        await self.wire().int([self.encoded("SADD"), self.encoded(key)] + members);
+    }
+
+    // SREM: how many members were removed.
+    async set_remove(key is string, members is @string) is int {
+        await self.wire().int([self.encoded("SREM"), self.encoded(key)] + self.encoded(members));
+    }
+
+    // SMEMBERS, in no particular order.
+    async set_members(key is string) is @Value {
+        await self.wire().values([self.encoded("SMEMBERS"), self.encoded(key)]);
+    }
+
+    // SISMEMBER.
+    async set_contains(key is string, member is string) is bool {
+        await self.wire()
+            .int([self.encoded("SISMEMBER"), self.encoded(key), self.encoded(member)]) == 1;
+    }
+
+    // SCARD.
+    async set_size(key is string) is int {
+        await self.wire().int([self.encoded("SCARD"), self.encoded(key)]);
+    }
+
+    // --- sorted sets (scores are finite floats) ---
+
+    // ZADD: how many members were added (score updates do not count).
+    async sorted_add(key is string, scores is %string:float) is int {
+        let args = scores.keys().reduce([self.encoded("ZADD"), self.encoded(key)]) -> acc, m {
+            acc + [self.encoded(scores[m].string()), self.encoded(m)];
+        };
+        await self.wire().int(args);
+    }
+
+    // ZSCORE: none when the member or key is missing.
+    async sorted_score(key is string, member is string) is Maybe<float> {
+        await self.wire().float([self.encoded("ZSCORE"), self.encoded(key), self.encoded(member)]);
+    }
+
+    // ZRANK: position by ascending score from 0, none when missing.
+    async sorted_rank(key is string, member is string) is Maybe<int> {
+        await self.wire().maybe_int(
+            [self.encoded("ZRANK"), self.encoded(key), self.encoded(member)]
+        );
+    }
+
+    // ZINCRBY: the new score.
+    async sorted_increment(key is string, member is string, by is float) is float {
+        let result = await self.wire().float(
+            [
+                self.encoded("ZINCRBY"),
+                self.encoded(key),
+                self.encoded(by.string()),
+                self.encoded(member)
+            ]
+        );
+        result else throw RedisError.unexpected_reply("ZINCRBY returned nil");
+    }
+
+    // ZREM: how many members were removed.
+    async sorted_remove(key is string, members is @string) is int {
+        await self.wire().int([self.encoded("ZREM"), self.encoded(key)] + self.encoded(members));
+    }
+
+    // ZCARD.
+    async sorted_size(key is string) is int {
+        await self.wire().int([self.encoded("ZCARD"), self.encoded(key)]);
+    }
+
+    // ZRANGE start..=stop WITHSCORES, by ascending score.
+    async sorted_range(key is string, start is int = 0, stop is int = -1) is @Scored {
+        let pairs = await self.wire().pairs([
+            self.encoded("ZRANGE"),
+            self.encoded(key),
+            self.encoded(start.string()),
+            self.encoded(stop.string()),
+            self.encoded("WITHSCORES")
+        ]);
+        (0..int(pairs.size() / 2)).map() -> i {
+            Scored(member: pairs[2 * i], score: pairs[2 * i + 1].float());
+        };
+    }
+
+    // ZRANGE BYSCORE with Redis bounds: "1", "(1" (exclusive), "-inf", "+inf".
+    async sorted_range_by_score(key is string, min is string, max is string) is @Value {
+        await self.wire().values(
+            [
+                self.encoded("ZRANGE"),
+                self.encoded(key),
+                self.encoded(min),
+                self.encoded(max),
+                self.encoded("BYSCORE")
+            ]
+        );
+    }
+
+    // --- iteration ---
+
+    // One SCAN step from cursor ("0" starts), keys matching pattern; count is
+    // a hint for the page size. RedisError.not_utf8 for a key that is not UTF-8.
+    async scan(cursor is string = "0", pattern is string = "*", count is int = 100) is ScanPage {
+        await self.wire().scan([
+            self.encoded("SCAN"),
+            self.encoded(cursor),
+            self.encoded("MATCH"),
+            self.encoded(pattern),
+            self.encoded("COUNT"),
+            self.encoded(count.string())
+        ]);
+    }
+
+    // Every key matching pattern, page by page, for `for await`.
+    keys(pattern is string = "*", count is int = 100) is KeyStream {
+        KeyStream(state: state, pattern: pattern, count: count);
+    }
+
+    // --- batches ---
+
+    // Sends commands in one round trip, without atomicity: each runs on its
+    // own, and an error reply stays in its place in Replies.
+    async pipeline(commands is @Command) is Replies {
+        await self.wire().batch(commands, false);
+    }
+
+    // MULTI/EXEC: all commands run together, none in between. A command the
+    // server refuses while queueing (unknown, wrong arity) aborts the whole
+    // transaction with RedisError.server(EXECABORT, ...), and nothing runs. A
+    // command that fails while executing (e.g. WRONGTYPE) keeps an error reply
+    // in its place; Redis does not roll back the others.
+    async transaction(commands is @Command) is Replies {
+        await self.wire().batch(commands, true);
+    }
+
+    // One command; its reply is Replies index 0.
+    async command(command is Command) is Replies {
+        await self.wire().batch([command], false);
+    }
+
+    // Opens a separate connection (same options) and WATCHes keys on it, for
+    // an optimistic read-modify-write; see Watch.
+    async watch(keys is @string) is Watch {
+        let watched = try {
+            await rn.watch(state, self.encoded(keys));
+        }
+        catch failure is NativeFailure {
+            throw RedisFailure(failure: failure).error();
+        };
+        Watch(state: watched);
+    }
+
+    // Closes the connection now; later commands throw RedisError.closed. The
+    // client also closes on scope exit. Closing again does nothing.
+    close() is void {
+        if open.compare_and_replace(expected: true, revised: false) {
+            rn.close(state);
+        }
+    }
+}
+
+// Seconds with millisecond precision as BLPOP expects them: "1.5".
+hidden object DecimalSeconds {
+    has millis is int;
+
+    DecimalSeconds(:millis);
+
+    text() is string {
+        let whole = int(millis / 1000);
+        let rest = millis - whole * 1000;
+        let padded = if rest < 10 {
+            "00" + rest.string();
+        }
+        else if rest < 100 {
+            "0" + rest.string();
+        }
+        else {
+            rest.string();
+        };
+        whole.string() + "." + padded;
+    }
+}
+
+// Keys matching a pattern, read lazily with SCAN for `for await`. Holds the
+// client's connection without owning it: after the client closes, next()
+// throws RedisError.closed.
+object KeyStream {
+    has state is rn.Connection;
+    has pattern is string;
+    has count is int;
+    has cursor is Atomic<string>;
+    has pending is Atomic<@string>;
+    has finished is Atomic<bool>;
+
+    // A scan of pattern with page-size hint count; use Client.keys().
+    KeyStream(state is rn.Connection, pattern is string, count is int) {
+        self.state = state;
+        self.pattern = pattern;
+        self.count = count;
+        let nothing is @string = [];
+        cursor = Atomic("0");
+        pending = Atomic(nothing);
+        finished = Atomic(false);
+    }
+
+    // The next key, none after the last page.
+    async next() is Maybe<string> {
+        loop {
+            let waiting = pending.value();
+            if waiting.size() > 0 {
+                pending.replace(waiting.drop(1));
+                return Maybe.some(waiting[0]);
+            }
+            if finished.value() {
+                return Maybe<string>.none;
+            }
+            let page = await Wire(state: state, timeout: 0).scan([
+                Utf8Encoded("SCAN").bytes(),
+                Utf8Encoded(cursor.value()).bytes(),
+                Utf8Encoded("MATCH").bytes(),
+                Utf8Encoded(pattern).bytes(),
+                Utf8Encoded("COUNT").bytes(),
+                Utf8Encoded(count.string()).bytes()
+            ]);
+            cursor.replace(page.cursor());
+            finished.replace(page.finished());
+            pending.replace(page.keys());
+        }
+    }
+}
+
+// A dedicated connection holding a WATCH: read what the change depends on,
+// then commit() it as a transaction. commit() is none when a watched key
+// changed in between (nothing ran); retry from Client.watch() then. The
+// session never reconnects: if its connection breaks, the watch is gone and
+// later calls throw RedisError.watch_lost. Closed on scope exit.
+object Watch {
+    has state is rn.Connection;
+
+    // Adopts a native WATCH session; use Client.watch().
+    Watch(:state);
+
+    destroy {
+        rn.close(state);
+    }
+
+    // GET on the watched connection.
+    async get(key is string) is Maybe<Value> {
+        await Wire(state: state, timeout: 0).value(
+            [Utf8Encoded("GET").bytes(), Utf8Encoded(key).bytes()]
+        );
+    }
+
+    // HGET on the watched connection.
+    async hash_get(key is string, field is string) is Maybe<Value> {
+        await Wire(state: state, timeout: 0).value(
+            [Utf8Encoded("HGET").bytes(), Utf8Encoded(key).bytes(), Utf8Encoded(field).bytes()]
+        );
+    }
+
+    // Any command on the watched connection; its reply is index 0.
+    async command(command is Command) is Replies {
+        await Wire(state: state, timeout: 0).batch([command], false);
+    }
+
+    // MULTI/EXEC of commands; none when a watched key changed and nothing ran.
+    // Errors as for Client.transaction(). The watch ends either way.
+    async commit(commands is @Command) is Maybe<Replies> {
+        let replies = await Wire(state: state, timeout: 0).batch(commands, true);
+        if replies.aborted() {
+            Maybe<Replies>.none;
+        }
+        else {
+            Maybe.some(replies);
+        }
+    }
+}

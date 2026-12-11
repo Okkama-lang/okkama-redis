@@ -1,0 +1,131 @@
+module redis/native;
+
+// The native surface of okkama-redis (Rust, ABI 1). Use the wrapper module
+// redis instead: it owns release and maps failures to RedisError. Every async
+// call sees cancellation within about 10 ms; a connection stopped mid-command
+// is dropped.
+
+// One connection (an ordinary client or a WATCH session); Client and Watch own their release.
+native object Connection;
+
+// The replies of a pipeline, transaction or single command; Replies and Reply own their release.
+native object Batch;
+
+// Connects, authenticates and selects the database on the blocking pool; failures: invalid_config, connect_failed, tls_failed, auth_failed.
+native async connect(
+    host is string,
+    port is int,
+    tls is bool,
+    ca is Maybe<@byte>,
+    cert is Maybe<@byte>,
+    key is Maybe<@byte>,
+    username is Maybe<string>,
+    password is Maybe<@byte>,
+    database is int,
+    resp3 is bool,
+    connect_ms is int,
+    command_ms is int,
+    idle_ms is int
+) is Connection;
+
+// Closes the connection at once; a command already running finishes within its deadline or at its cancellation.
+native close(connection is Connection) is void;
+
+// Whether a connection is held now.
+native connected(connection is Connection) is bool;
+
+// How many times this handle has connected (1, then +1 per reconnect).
+native connects(connection is Connection) is int;
+
+// Sends one command; a status reply.
+native async call_status(connection is Connection, command is @@byte, timeout_ms is int) is string;
+
+// Sends one command; an integer reply.
+native async call_int(connection is Connection, command is @@byte, timeout_ms is int) is int;
+
+// Sends one command; an integer or nil.
+native async call_maybe_int(
+    connection is Connection,
+    command is @@byte,
+    timeout_ms is int
+) is Maybe<int>;
+
+// Sends one command; a string or nil.
+native async call_bytes(
+    connection is Connection,
+    command is @@byte,
+    timeout_ms is int
+) is Maybe<@byte>;
+
+// Sends one command; a float or nil.
+native async call_float(
+    connection is Connection,
+    command is @@byte,
+    timeout_ms is int
+) is Maybe<float>;
+
+// Sends one command; an array of strings (nil is empty).
+native async call_list(connection is Connection, command is @@byte, timeout_ms is int) is @@byte;
+
+// Sends one command; an array of strings or nils.
+native async call_maybe_list(
+    connection is Connection,
+    command is @@byte,
+    timeout_ms is int
+) is @Maybe<@byte>;
+
+// Sends one command; pairs flattened as key, value, key, value.
+native async call_pairs(connection is Connection, command is @@byte, timeout_ms is int) is @@byte;
+
+// Sends one SCAN-family command; the cursor, then the items.
+native async call_scan(connection is Connection, command is @@byte, timeout_ms is int) is @@byte;
+
+// Sends commands in one round trip; atomic wraps them in MULTI/EXEC.
+native async pipeline(
+    connection is Connection,
+    commands is @@@byte,
+    atomic is bool,
+    timeout_ms is int
+) is Batch;
+
+// Opens a dedicated connection that WATCHes keys.
+native async watch(connection is Connection, keys is @@byte) is Connection;
+
+// Number of replies.
+native batch_size(batch is Batch) is int;
+
+// Whether a WATCH conflict aborted the transaction.
+native batch_aborted(batch is Batch) is bool;
+
+// Kind of reply index: nil, int, bytes, status, double, bool, array, map, bignumber or error.
+native batch_kind(batch is Batch, index is int) is string;
+
+// CODE message of an error reply; none otherwise.
+native batch_error(batch is Batch, index is int) is Maybe<string>;
+
+// Reply index as a status.
+native batch_status(batch is Batch, index is int) is string;
+
+// Reply index as an integer.
+native batch_int(batch is Batch, index is int) is int;
+
+// Reply index as an integer or nil.
+native batch_maybe_int(batch is Batch, index is int) is Maybe<int>;
+
+// Reply index as a string or nil.
+native batch_bytes(batch is Batch, index is int) is Maybe<@byte>;
+
+// Reply index as a float or nil.
+native batch_float(batch is Batch, index is int) is Maybe<float>;
+
+// Reply index as an array of strings.
+native batch_list(batch is Batch, index is int) is @@byte;
+
+// Reply index as an array of strings or nils.
+native batch_maybe_list(batch is Batch, index is int) is @Maybe<@byte>;
+
+// Reply index as flattened pairs.
+native batch_pairs(batch is Batch, index is int) is @@byte;
+
+// Releases the replies.
+native batch_release(batch is Batch) is void;

@@ -1,0 +1,466 @@
+module suite/lifecycle;
+
+// Connection lifecycle against a live server: authentication and ACL,
+// verified TLS, deadlines, broken connections and recovery, close, and how
+// commands behave beside other tasks, under cancellation and under Within.
+
+import "server" take Server;
+import "pkg/redis/src/redis" take Options, Client, Value, Command, RedisError, Popped;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock;
+import "async/atomic" take Atomic;
+import "async/scope" take FutureGroup;
+import "async/timeout" take Within, Before, TimedOut;
+
+// Counts 20 ms ticks until stopped: proof that the VM keeps running.
+object Ticker {
+    has count is Atomic<int>;
+    has stop is Atomic<bool>;
+
+    Ticker(:count, :stop);
+
+    async run() is int {
+        let clock = SystemClock();
+        loop {
+            if stop.value() {
+                last;
+            }
+            await clock.wait(Duration(seconds: rat(1, 50)));
+            count.replace(count.value() + 1);
+        }
+        count.value();
+    }
+}
+
+// Increments a key several times through a shared client.
+object Bumper {
+    Bumper();
+
+    async run(client is Client, key is string, times is int) is int {
+        for 0..times -> i {
+            await client.increment(key);
+        }
+        times;
+    }
+}
+
+// One blocking pop through a borrowed client, as a task of its own.
+object Popper {
+    Popper();
+
+    async run(client is Client, key is string, wait is Duration) is Maybe<Popped> {
+        await client.list_wait_pop_front([key], wait);
+    }
+}
+
+// Pushes one value to a list after a pause, as a task of its own.
+object Pusher {
+    Pusher();
+
+    async run(client is Client, key is string, after is Duration) is int {
+        await SystemClock().wait(after);
+        await client.list_push_back(key, ["late"]);
+    }
+}
+
+// Watches the server's side of a connection.
+object Departure {
+    Departure();
+
+    // Whether the server dropped connection id within about a second (CLIENT LIST, every 10 ms).
+    async gone(admin is Client, id is int) is bool {
+        let clock = SystemClock();
+        let seen = Atomic(false);
+        for 0..100 -> i {
+            if !seen.value() {
+                let listed = await admin.command(Command("CLIENT", ["LIST", "ID", id.string()]));
+                if (listed.value(0) else Value(data: [])).bytes().size() == 0 {
+                    seen.replace(true);
+                }
+                else {
+                    await clock.wait(Duration(seconds: rat(1, 100)));
+                }
+            }
+        }
+        seen.value();
+    }
+}
+
+async test "authentication failures name no secret" {
+    let server = Server();
+    let missing = try {
+        await Options(host: server.host(), port: server.port(), resp3: server.resp3()).connect();
+        "connected";
+    }
+    catch RedisError.auth_failed(m) {
+        "auth";
+    };
+    test.is(missing, "auth");
+    let wrong = try {
+        await Options(host: server.host(), port: server.port(), password: "wrong-test-secret")
+            .connect();
+        "connected";
+    }
+    catch RedisError.auth_failed(m) {
+        m;
+    };
+    test.ok(wrong != "connected");
+    test.ok(wrong.find("wrong-test-secret") == Maybe<int>.none);
+}
+
+async test "an ACL user is limited to its keys and commands" {
+    let server = Server();
+    let app = await Options(
+        host: server.host(),
+        port: server.port(),
+        username: "app",
+        password: server.app_password(),
+        resp3: server.resp3()
+    ).connect();
+    test.ok(await app.set("app:okkama-redis-lifecycle", "1"));
+    let other = try {
+        await app.set("other:key", "1");
+        "";
+    }
+    catch RedisError.server(code, _) {
+        code;
+    };
+    test.is(other, "NOPERM");
+    let flush = try {
+        (await app.command(Command("FLUSHDB", []))).status(0);
+        "";
+    }
+    catch RedisError.server(code, _) {
+        code;
+    };
+    test.is(flush, "NOPERM");
+    test.is(await app.delete(["app:okkama-redis-lifecycle"]), 1);
+}
+
+async test "TLS verifies the certificate and the host name" {
+    let server = Server();
+    let tls = await Options(
+        host: server.host(),
+        port: server.tls_port(),
+        tls: true,
+        ca: server.pem("ca.pem"),
+        password: server.password(),
+        resp3: server.resp3()
+    ).connect();
+    test.is(await tls.ping(), "PONG");
+    let mutual = await Options(
+        host: server.host(),
+        port: server.tls_port(),
+        tls: true,
+        ca: server.pem("ca.pem"),
+        client_certificate: server.pem("client.pem"),
+        client_key: server.pem("client.key"),
+        password: server.password()
+    ).connect();
+    test.is(await mutual.ping(), "PONG");
+    let unknown = try {
+        await Options(
+            host: server.host(),
+            port: server.tls_port(),
+            tls: true,
+            ca: server.pem("other-ca.pem"),
+            password: server.password()
+        ).connect();
+        "connected";
+    }
+    catch RedisError.tls_failed(_) {
+        "refused";
+    };
+    test.is(unknown, "refused");
+    let system = try {
+        await Options(
+            host: server.host(),
+            port: server.tls_port(),
+            tls: true,
+            password: server.password()
+        ).connect();
+        "connected";
+    }
+    catch RedisError.tls_failed(_) {
+        "refused";
+    };
+    test.is(system, "refused");
+    let wrong_name = try {
+        await Options(
+            host: "127.0.0.1",
+            port: server.tls_port(),
+            tls: true,
+            ca: server.pem("ca.pem"),
+            password: server.password()
+        ).connect();
+        "connected";
+    }
+    catch RedisError.tls_failed(_) {
+        "refused";
+    };
+    test.is(wrong_name, "refused");
+}
+
+async test "connect failures are typed and nothing hangs" {
+    let refused = try {
+        await Options(host: "127.0.0.1", port: 1, connect_timeout: Duration(seconds: rat(1, 2)))
+            .connect();
+        "connected";
+    }
+    catch RedisError.connect_failed(_) {
+        "refused";
+    };
+    test.is(refused, "refused");
+    let invalid = try {
+        await Options(port: 0).connect();
+        "connected";
+    }
+    catch RedisError.invalid_config(_) {
+        "invalid";
+    };
+    test.is(invalid, "invalid");
+}
+
+async test "a timeout drops the connection; the next command reconnects and nothing is resent" {
+    let server = Server();
+    let client = await Options(
+        host: server.host(),
+        port: server.port(),
+        password: server.password(),
+        resp3: server.resp3(),
+        command_timeout: Duration(seconds: rat(1, 5))
+    ).connect();
+    let started = server.now();
+    let outcome = try {
+        await client.command(Command("BLPOP", [server.key("never"), "5"]));
+        "reply";
+    }
+    catch RedisError.timeout {
+        "timeout";
+    };
+    test.is(outcome, "timeout");
+    test.ok(server.now() - started < 1500);
+    test.ok(!client.connected());
+    test.is(client.connects(), 1);
+    test.is(await client.ping(), "PONG");
+    test.is(client.connects(), 2);
+}
+
+async test "a killed connection is reported once, then the client recovers" {
+    let server = Server();
+    let client = await Options(
+        host: server.host(),
+        port: server.port(),
+        password: server.password(),
+        resp3: server.resp3(),
+        idle_check: Duration(seconds: 0.rat())
+    ).connect();
+    let key = server.key("killed");
+    let id = (await client.command(Command("CLIENT", ["ID"]))).int(0);
+    let admin = await server.client();
+    await admin.command(Command("CLIENT", ["KILL", "ID", id.string()]));
+    let first = try {
+        await client.increment(key);
+        "ran";
+    }
+    catch RedisError.disconnected(_) {
+        "unknown";
+    };
+    test.is(first, "unknown");
+    test.is(await client.increment(key), 1);
+    test.is(client.connects(), 2);
+    // With the idle check, a dead idle connection is replaced before sending.
+    let checked = await Options(
+        host: server.host(),
+        port: server.port(),
+        password: server.password(),
+        idle_check: Duration(seconds: rat(1, 1000))
+    ).connect();
+    let checked_id = (await checked.command(Command("CLIENT", ["ID"]))).int(0);
+    await admin.command(Command("CLIENT", ["KILL", "ID", checked_id.string()]));
+    await SystemClock().wait(Duration(seconds: rat(1, 50)));
+    test.is(await checked.increment(key), 2);
+    test.is(checked.connects(), 2);
+    test.is(await admin.delete([key]), 1);
+}
+
+async test "a closed client refuses commands" {
+    let server = Server();
+    let client = await server.client();
+    client.close();
+    let after = try {
+        await client.ping();
+        "pong";
+    }
+    catch RedisError.closed {
+        "closed";
+    };
+    test.is(after, "closed");
+}
+
+async test "other tasks keep running while a command waits on the server" {
+    let server = Server();
+    let client = await server.client();
+    let count = Atomic(0);
+    let stop = Atomic(false);
+    let ticker = spawn Ticker(count: count, stop: stop).run();
+    let started = server.now();
+    let popped = await client.list_wait_pop_front(
+        [server.key("slow")],
+        Duration(seconds: rat(3, 5))
+    );
+    let waited = server.now() - started;
+    stop.replace(true);
+    let ticks = await ticker;
+    test.ok(popped == Maybe<Popped>.none);
+    test.ok(waited >= 550);
+    // About 30 ticks of 20 ms fit into the 600 ms wait; a blocked VM would give 0 or 1.
+    test.ok(ticks >= 15);
+}
+
+async test "concurrent tasks share one client" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("shared");
+    let group is FutureGroup<int> = FutureGroup();
+    for 0..8 -> i {
+        group.start(Bumper().run(client, key, 25));
+    }
+    await group.wait();
+    test.is((await client.get(key) else Value(data: [])).int(), 200);
+    test.is(client.connects(), 1);
+    test.is(await client.delete([key]), 1);
+}
+
+async test "cancelling a blocking pop releases the caller at once, and the server lets go" {
+    let server = Server();
+    let client = await server.client();
+    let admin = await server.client();
+    let key = server.key("cancel");
+    let id = (await client.command(Command("CLIENT", ["ID"]))).int(0);
+    let job = spawn Popper().run(client, key, Duration(seconds: 5.rat()));
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    let cancelled_at = server.now();
+    job.cancel();
+    let outcome = try {
+        await job;
+        "value";
+    }
+    catch e is Cancelled {
+        "cancelled";
+    };
+    let released = server.now() - cancelled_at;
+    test.is(outcome, "cancelled");
+    // The native call sees the cancellation within a 10 ms slice; far from the 5 s wait.
+    test.ok(released < 1000);
+    // The connection was in the middle of BLPOP, so it was dropped; that ended
+    // the BLPOP on the server, and a value pushed now stays in the list.
+    test.ok(await Departure().gone(admin, id));
+    await admin.list_push_back(key, ["kept"]);
+    test.is(await admin.list_size(key), 1);
+    // The next command reconnects; nothing is resent.
+    test.is(await client.ping(), "PONG");
+    test.is(client.connects(), 2);
+    test.ok(client.connected());
+    test.is(await admin.delete([key]), 1);
+}
+
+async test "cancelling a command that waits for its turn leaves the running one alone" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("turn");
+    let running = spawn Popper()
+        .run(client, server.key("turn-empty"), Duration(seconds: rat(3, 5)));
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    let queued = spawn Bumper().run(client, key, 1);
+    await SystemClock().wait(Duration(seconds: rat(1, 20)));
+    let cancelled_at = server.now();
+    queued.cancel();
+    let outcome = try {
+        await queued;
+        "ran";
+    }
+    catch e is Cancelled {
+        "cancelled";
+    };
+    test.is(outcome, "cancelled");
+    test.ok(server.now() - cancelled_at < 400);
+    // The BLPOP holding the connection ends normally at its wait, on the same connection.
+    test.ok(await running == Maybe<Popped>.none);
+    test.is(client.connects(), 1);
+    test.is(await client.exists([key]), 0);
+}
+
+async test "Within ends a blocking command at its limit" {
+    let server = Server();
+    let client = await server.client();
+    let started = server.now();
+    let bounded is Within<Maybe<Popped>> = Within(
+        origin: client.list_wait_pop_front([server.key("within")], Duration(seconds: 5.rat())),
+        limit: Duration(seconds: rat(1, 10)),
+        clock: SystemClock()
+    );
+    let outcome = try {
+        await bounded.outcome();
+        "value";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    let took = server.now() - started;
+    test.ok(took >= 100);
+    test.ok(took < 1000);
+    test.is(await client.ping(), "PONG");
+    test.is(client.connects(), 2);
+}
+
+async test "Within gives the value of a command that finishes before its limit" {
+    let server = Server();
+    let client = await server.client();
+    let admin = await server.client();
+    let key = server.key("within-value");
+    let pusher = spawn Pusher().run(admin, key, Duration(seconds: rat(1, 10)));
+    let started = server.now();
+    let bounded is Within<Maybe<Popped>> = Within(
+        origin: client.list_wait_pop_front([key], Duration(seconds: 5.rat())),
+        limit: Duration(seconds: 2.rat()),
+        clock: SystemClock()
+    );
+    let popped = await bounded.outcome();
+    await pusher;
+    test.ok(server.now() - started < 1000);
+    let value = match popped {
+        case Maybe.some(p): p.value().string();
+        case Maybe.none: "the pop timed out on the server";
+    };
+    test.is(value, "late");
+    // Nothing was cancelled: the connection stays.
+    test.is(client.connects(), 1);
+    test.is(await admin.list_size(key), 0);
+}
+
+async test "Before ends a blocking command at its deadline; the next command reconnects" {
+    let server = Server();
+    let client = await server.client();
+    let clock = SystemClock();
+    let started = server.now();
+    let bounded is Before<Maybe<Popped>> = Before(
+        origin: client.list_wait_pop_front([server.key("before")], Duration(seconds: 5.rat())),
+        deadline: clock.monotonic_instant() + Duration(seconds: rat(1, 10)),
+        clock: clock
+    );
+    let outcome = try {
+        await bounded.outcome();
+        "value";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    let took = server.now() - started;
+    test.ok(took >= 100);
+    test.ok(took < 1000);
+    test.is(await client.ping(), "PONG");
+    test.is(client.connects(), 2);
+}

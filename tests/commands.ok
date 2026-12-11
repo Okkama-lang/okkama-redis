@@ -1,0 +1,259 @@
+module suite/commands;
+
+// Typed commands against a live server: keys and expiry, binary values,
+// counters, hashes, lists, sets, sorted sets, SCAN and typed errors.
+
+import "server" take Server;
+import "pkg/redis/src/redis" take Client, Value, Condition, Expiry, RedisError, Command, Scored,
+    Popped;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+import "encoding/utf" take Utf8Encoded;
+
+async test "binary values round-trip unchanged" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("binary");
+    let all = (0..256).map() -> i {
+        byte(i);
+    };
+    test.ok(await client.set(key, all));
+    let got = await client.get(key) else Value(data: []);
+    test.is(got.bytes(), all);
+    test.is(await client.length(key), 256);
+    test.throws(RedisError) {
+        got.string();
+    };
+    let missing = await client.get(server.key("missing"));
+    test.ok(missing == Maybe<Value>.none);
+    test.is(await client.delete([key]), 1);
+}
+
+async test "SET conditions and expiry" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("cond");
+    test.ok(await client.set(key: key, value: "one", when: Condition.if_absent));
+    test.ok(!await client.set(key: key, value: "two", when: Condition.if_absent));
+    test.ok(!await client.set(key: server.key("absent"), value: "x", when: Condition.if_present));
+    test.ok(await client.set(key: key, value: "three", when: Condition.if_present));
+    test.is((await client.get(key) else Value(data: [])).string(), "three");
+    test.ok(await client.expiry(key) == Expiry.never);
+    test.ok(await client.expire(key, Duration(seconds: 100.rat())));
+    let left = match await client.expiry(key) {
+        case Expiry.after(ms): ms;
+        else {
+            -1;
+        }
+    };
+    test.ok(left > 90000 && left <= 100000);
+    test.ok(await client.persist(key));
+    test.ok(await client.expiry(server.key("nothing")) == Expiry.missing);
+    test.ok(await client.set(key: key, value: "brief", ttl: Duration(seconds: rat(1, 20))));
+    test.is(await client.exists([key]), 1);
+    test.is(await client.delete([key]), 1);
+}
+
+async test "counters and typed server errors" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("counter");
+    test.is(await client.increment(key), 1);
+    test.is(await client.increment(key: key, by: 41), 42);
+    test.is(await client.decrement(key: key, by: 2), 40);
+    test.is(await client.increment_float(key, 0.5), 40.5);
+    await client.set(key, "not a number");
+    let code = try {
+        await client.increment(key);
+        "";
+    }
+    catch RedisError.server(code, _) {
+        code;
+    };
+    test.is(code, "ERR");
+    let list = server.key("list-not-string");
+    await client.list_push_back(list, ["x"]);
+    let wrong = try {
+        await client.get(list);
+        "";
+    }
+    catch RedisError.server(code, _) {
+        code;
+    };
+    test.is(wrong, "WRONGTYPE");
+    test.is(await client.ping(), "PONG");
+    test.is(await client.delete([key, list]), 2);
+}
+
+async test "many keys at once" {
+    let server = Server();
+    let client = await server.client();
+    let a = server.key("many-a");
+    let b = server.key("many-b");
+    await client.set_many([a: "1", b: "2"]);
+    let got = await client.get_many([a, server.key("many-none"), b]);
+    test.is(got.size(), 3);
+    test.is(((got[0]) else Value(data: [])).int(), 1);
+    test.ok(got[1] == Maybe<Value>.none);
+    test.is(((got[2]) else Value(data: [])).int(), 2);
+    test.is(await client.append(a, [byte(50)]), 2);
+    test.is((await client.take(a) else Value(data: [])).string(), "12");
+    test.is(await client.exists([a, b]), 1);
+    await client.rename(b, a);
+    test.is(await client.delete([a, b]), 1);
+}
+
+async test "hashes" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("hash");
+    test.is(await client.hash_set(key, ["name": "ada", "lang": "okkama"]), 2);
+    test.is(await client.hash_set(key, ["blob": [byte(0), byte(255)]]), 1);
+    test.is((await client.hash_get(key, "name") else Value(data: [])).string(), "ada");
+    test.ok(await client.hash_get(key, "nope") == Maybe<Value>.none);
+    let entries = await client.hash_entries(key);
+    test.is(entries.size(), 3);
+    test.is(entries["lang"].string(), "okkama");
+    test.is(entries["blob"].bytes(), [byte(0), byte(255)]);
+    let some = await client.hash_get_many(key, ["name", "nope"]);
+    test.ok(some[1] == Maybe<Value>.none);
+    test.is(await client.hash_increment(key: key, field: "visits", by: 3), 3);
+    test.ok(await client.hash_exists(key, "visits"));
+    test.is(await client.hash_delete(key, ["visits", "nope"]), 1);
+    test.is(await client.hash_size(key), 3);
+    test.is(await client.delete([key]), 1);
+}
+
+async test "lists, including a blocking pop" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("list");
+    test.is(await client.list_push_back(key, ["a", "b", "c"]), 3);
+    test.is(await client.list_push_front(key, ["z"]), 4);
+    test.is(
+        (await client.list_range(key)).map() -> v {
+            v.string();
+        },
+        ["z", "a", "b", "c"]
+    );
+    test.is((await client.list_pop_front(key) else Value(data: [])).string(), "z");
+    test.is((await client.list_pop_back(key) else Value(data: [])).string(), "c");
+    test.is(await client.list_size(key), 2);
+    let popped = await client.list_wait_pop_front(
+        [server.key("empty"), key],
+        Duration(seconds: 1.rat())
+    );
+    match popped {
+        case Maybe.some(p) {
+            test.is(p.key(), key);
+            test.is(p.value().string(), "a");
+        }
+        case Maybe.none: test.fail("expected a value");
+    }
+    let started = server.now();
+    let nothing = await client.list_wait_pop_front(
+        [server.key("empty")],
+        Duration(seconds: rat(1, 5))
+    );
+    test.ok(nothing == Maybe<Popped>.none);
+    test.ok(server.now() - started >= 150);
+    test.is(await client.delete([key]), 1);
+}
+
+async test "sets and sorted sets" {
+    let server = Server();
+    let client = await server.client();
+    let set = server.key("set");
+    test.is(await client.set_add(set, ["x", "y", "x"]), 2);
+    test.ok(await client.set_contains(set, "x"));
+    test.ok(!await client.set_contains(set, "q"));
+    test.is(await client.set_size(set), 2);
+    test.is(await client.set_remove(set, ["x"]), 1);
+    test.is(
+        (await client.set_members(set)).map() -> v {
+            v.string();
+        },
+        ["y"]
+    );
+    let z = server.key("zset");
+    test.is(await client.sorted_add(z, ["a": 1.0, "b": 2.5, "c": -3.0]), 3);
+    test.ok(await client.sorted_score(z, "b") == Maybe.some(2.5));
+    test.ok(await client.sorted_score(z, "nope") == Maybe<float>.none);
+    test.ok(await client.sorted_rank(z, "a") == Maybe.some(1));
+    test.is(await client.sorted_increment(z, "a", 2.0), 3.0);
+    let ranked = await client.sorted_range(z);
+    test.is(
+        ranked.map() -> s {
+            s.member().string();
+        },
+        ["c", "b", "a"]
+    );
+    test.is(
+        ranked.map() -> s {
+            s.score();
+        },
+        [-3.0, 2.5, 3.0]
+    );
+    test.is(
+        (await client.sorted_range_by_score(z, "(2.5", "+inf")).map() -> v {
+            v.string();
+        },
+        ["a"]
+    );
+    test.is(await client.sorted_remove(z, ["c"]), 1);
+    test.is(await client.sorted_size(z), 2);
+    // An infinite score exists in Redis but not in an Okkama float.
+    await client.command(Command("ZADD", [z, "+inf", "top"]));
+    test.throws(RedisError) {
+        await client.sorted_score(z, "top");
+    };
+    test.is(await client.delete([set, z]), 2);
+}
+
+async test "SCAN pages and the key stream visit every key" {
+    let server = Server();
+    let client = await server.client();
+    let prefix = server.key("scan:");
+    let empty is %string:string = [:];
+    let entries = (0..120).reduce(empty) -> acc, i {
+        acc + [prefix + i.string(): "v"];
+    };
+    await client.set_many(entries);
+    let page = await client.scan(pattern: prefix + "*", count: 10);
+    test.ok(page.keys().size() <= 120);
+    let seen = Atomic(0);
+    for await client.keys(pattern: prefix + "*", count: 25) -> key {
+        test.ok(key.starts_with(prefix));
+        seen.replace(seen.value() + 1);
+    }
+    test.ok(seen.value() >= 120);
+    test.is(await client.delete(entries.keys()), 120);
+}
+
+async test "raw commands through Command" {
+    let server = Server();
+    let client = await server.client();
+    let key = server.key("raw");
+    let reply = await client.command(Command("SET", [key, "v"]));
+    test.is(reply.size(), 1);
+    test.is(reply.status(0), "OK");
+    let binary = await client.command(
+        Command([Utf8Encoded("GET").bytes(), Utf8Encoded(key).bytes()])
+    );
+    test.is((binary.value(0) else Value(data: [])).string(), "v");
+    let refused = try {
+        await client.command(Command("MULTI", []));
+        "";
+    }
+    catch RedisError.invalid_argument(m) {
+        "refused";
+    };
+    test.is(refused, "refused");
+    let bad = await client.command(Command("NOSUCHCOMMAND", []));
+    test.is(bad.kind(0), "error");
+    test.ok(bad.error(0) != Maybe<RedisError>.none);
+    test.throws(RedisError) {
+        bad.status(0);
+    };
+    test.is(await client.delete([key]), 1);
+}

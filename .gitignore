@@ -1,0 +1,9 @@
+# Test certificates, servers' scratch and local SDK wiring
+.test/
+.cargo/
+target/
+/native/target/
+/core/target/
+pkg/
+pkg.blade-new/
+.DS_Store

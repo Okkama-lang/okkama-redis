@@ -1,0 +1,69 @@
+module quickstart;
+
+import "pkg/redis/src/redis" take Options, Client, Command, Value, RedisError;
+import "os/environment" take Environment;
+import "io/stdout" take Stdout;
+import "time/duration" take Duration;
+
+async main() is int {
+    let env = Environment();
+    let out = Stdout();
+    // Connect: host and port, a password (or username: and password: for an
+    // ACL user); TLS is tls: true with ca: the PEM of your CA.
+    let client = await Options(
+        host: "localhost",
+        port: env.int("OKKAMA_REDIS_PORT"),
+        password: env.text("OKKAMA_REDIS_PASSWORD"),
+        command_timeout: Duration(seconds: 2.rat())
+    ).connect();
+
+    // Strings, counters and expiry.
+    await client.set(key: "quickstart:greeting", value: "hello", ttl: Duration(seconds: 60.rat()));
+    let greeting = await client.get("quickstart:greeting") else Value(data: []);
+    out.writeln(greeting.string());
+    out.writeln("visits: " + (await client.increment("quickstart:visits")).string());
+
+    // A hash.
+    await client.hash_set("quickstart:user", ["name": "Ada", "lang": "Okkama"]);
+    out.writeln(
+        "lang: " + (await client.hash_get("quickstart:user", "lang") else Value(data: [])).string()
+    );
+
+    // A pipeline: one round trip, replies in order.
+    let replies = await client.pipeline([
+        Command("INCR", ["quickstart:visits"]),
+        Command("GET", ["quickstart:greeting"])
+    ]);
+    out.writeln("pipeline: " + replies.int(0).string() + " " +
+        (replies.value(1) else Value(data: [])).string());
+
+    // A transaction: MULTI/EXEC, the commands run together.
+    let done = await client.transaction([
+        Command("SET", ["quickstart:a", "1"]),
+        Command("INCR", ["quickstart:a"])
+    ]);
+    out.writeln("transaction: " + done.int(1).string());
+
+    // Optimistic locking: WATCH, read, then commit unless the key changed.
+    let watch = await client.watch(["quickstart:a"]);
+    let current = (await watch.get("quickstart:a") else Value(data: [])).int();
+    match await watch.commit([Command("SET", ["quickstart:a", (current * 10).string()])]) {
+        case Maybe.some(r): out.writeln("watched commit: " + r.status(0));
+        case Maybe.none: out.writeln("watched key changed; retry");
+    }
+
+    // Typed errors.
+    let wrong = try {
+        await client.hash_get("quickstart:greeting", "x");
+        "no error";
+    }
+    catch RedisError.server(code, _) {
+        code;
+    };
+    out.writeln("error: " + wrong);
+
+    await client.delete(
+        ["quickstart:greeting", "quickstart:visits", "quickstart:user", "quickstart:a"]
+    );
+    0;
+}
