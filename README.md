@@ -58,7 +58,7 @@ This is `examples/quickstart.ok`, executed by `scripts/okkama-tests.sh` through 
 `OKKAMA_REDIS_PASSWORD`.
 
 <!-- quickstart:begin -->
-```okkama
+```typescript
 module quickstart;
 
 import "pkg/redis/src/redis" take Options, Client, Command, Value, RedisError;
@@ -133,7 +133,7 @@ async main() is int {
 
 TLS and an ACL user (a fragment; `File` and `Path` come from `fs/file` and `fs/path`):
 
-```okkama
+```typescript
 let client = await Options(host: "cache.example.net", port: 6380, tls: true,
     ca: File(Path("ca.pem")).binary().bytes(), username: "app", password: secret).connect();
 ```
@@ -295,7 +295,7 @@ with LMOVE/BLMOVE: move the value atomically to a processing list, handle it, th
 from there. A cancelled move leaves the value in the processing list, where a recovery step finds
 it. The package has no typed action for LMOVE/BLMOVE yet; send them with `command`:
 
-```okkama
+```typescript
 // Waits up to 5 s for a job; the server moves it to jobs:processing atomically.
 let moved = await client.command(
     Command("BLMOVE", ["jobs", "jobs:processing", "LEFT", "RIGHT", "5"])
